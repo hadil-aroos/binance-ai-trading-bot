@@ -1,0 +1,10 @@
+.env
+state.json
+state.json.tmp
+decisions.jsonl
+__pycache__/
+.venv/
+state-*.json
+decisions-*.jsonl
+live.json
+live.json.tmp

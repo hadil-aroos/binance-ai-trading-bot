@@ -1,0 +1,20 @@
+[Unit]
+Description=Binance AI trading bot (5-agent council)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@APP_DIR@
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@APP_DIR@/.venv/bin/python main.py
+Restart=always
+RestartSec=30
+# Ctrl+C-style stop so the bot saves state.json before exiting
+KillSignal=SIGINT
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
