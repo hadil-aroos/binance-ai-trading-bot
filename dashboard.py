@@ -3,8 +3,8 @@
     python dashboard.py              # http://127.0.0.1:8050
     python dashboard.py --port 9000
 
-Read-only: it never places orders or changes bot state. Open to the local network
-(phones on the same Wi-Fi); pass --host 127.0.0.1 to keep it to this PC.
+Read-only: it never places orders or changes bot state. Listens on this PC only
+(127.0.0.1). To open it on a phone, use the separate home-wifi-share project (wifi_share.py --port 8050).
 Run it next to the bot (separate terminal); the page refreshes itself.
 """
 import argparse
@@ -308,21 +308,13 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser(description="Trading bot dashboard")
     ap.add_argument("--port", type=int, default=int(os.getenv("DASHBOARD_PORT", "8050")))
-    # 0.0.0.0 lets other devices on the Wi-Fi (a phone) open it; --host 127.0.0.1 keeps it to this PC.
-    ap.add_argument("--host", default=os.getenv("DASHBOARD_HOST", "0.0.0.0"))
+    # This PC only. Phones: see home-wifi-share (key-protected gateway in front of this port).
+    ap.add_argument("--host", default=os.getenv("DASHBOARD_HOST", "127.0.0.1"))
     args = ap.parse_args()
     Handler.cfg = Config()
     Handler.token = os.getenv("DASHBOARD_TOKEN", "").strip()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"Dashboard on http://127.0.0.1:{args.port}  (Ctrl+C to stop)", flush=True)
-    if args.host == "0.0.0.0":
-        try:
-            import socket
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.connect(("192.168.1.1", 80))  # picks the Wi-Fi address; sends nothing
-                print(f"On your phone (same Wi-Fi): http://{s.getsockname()[0]}:{args.port}", flush=True)
-        except OSError:
-            pass
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -40,8 +40,7 @@ Click **Create**. When it shows **Running**, copy the **Public IP address**.
 - *"Out of capacity"* for Ampere: try another *Availability domain* in the same screen, try again later, or
   pick the AMD shape **VM.Standard.E2.1.Micro** (also Always Free; 1 GB is enough, the setup adds swap).
 - The login user on Ubuntu images is **`ubuntu`**.
-- Only port 22 (SSH) is open, which is all we need: the dashboard reaches your phone through the
-  protected Cloudflare link, not an open port.
+- Only port 22 (SSH) is open, which is all we need.
 
 Check you can log in (type `yes` the first time), then `exit`:
 ```powershell
@@ -62,27 +61,21 @@ ssh ubuntu@YOUR_SERVER_IP
    ```bash
    cd ~/binance_ai_bot && bash deploy/setup.sh
    ```
-   It installs Python, checks Binance is reachable from the server, runs the tests, and starts three
-   services that start on boot and restart themselves if they crash: the **bot**, the **dashboard**, and
-   the **phone link**.
+   It installs Python, checks Binance is reachable from the server, runs the tests, and starts two
+   services that start on boot and restart themselves if they crash: the **bot** and the **dashboard**.
 
-## 5. Your phone link
+## 5. Dashboard on your phone
 
-**Server:**
-```bash
-bash deploy/botctl.sh link
-```
-Open the printed `https://...trycloudflare.com/?key=...` address on your phone. The address changes when
-the server or the link service restarts; run the command again to get the new one.
+Use the separate **home-wifi-share** project on the server: run `wifi_share.py --port 8050` and its
+`linux/install_tunnel.sh` (see its README). It puts a key-protected link in front of the dashboard.
 
 ## Everyday commands (Server, in `~/binance_ai_bot`)
 
 | Command | Does |
 |---|---|
-| `bash deploy/botctl.sh status` | are bot, dashboard and phone link running? |
+| `bash deploy/botctl.sh status` | are bot and dashboard running? |
 | `bash deploy/botctl.sh logs` | live bot log (Ctrl+C to leave) |
 | `bash deploy/botctl.sh trades` | recent opened / closed / added trades |
-| `bash deploy/botctl.sh link` | current phone link |
 | `bash deploy/botctl.sh check` | test the Gemini and Groq keys |
 | `bash deploy/botctl.sh restart` | after changing `.env` or uploading new code |
 

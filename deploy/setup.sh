@@ -55,36 +55,14 @@ echo "==> Running offline tests"
 .venv/bin/python test_offline.py | tail -1
 
 echo "==> Installing systemd services"
-for svc in binance-bot binance-dashboard binance-tunnel; do
+for svc in binance-bot binance-dashboard; do
   sed "s#@APP_DIR@#${APP_DIR}#g; s#@USER@#${RUN_USER}#g" "deploy/${svc}.service.in" \
     | $SUDO tee "/etc/systemd/system/${svc}.service" >/dev/null
 done
 $SUDO systemctl daemon-reload
 $SUDO systemctl enable --now binance-dashboard >/dev/null 2>&1
 
-# Phone link: only when the dashboard is protected by a key (it is reachable from the internet)
-if grep -qE '^DASHBOARD_TOKEN=.{16,}' .env; then
-  if ! command -v cloudflared >/dev/null; then
-    echo "==> Installing cloudflared (official Cloudflare release)"
-    case "$(dpkg --print-architecture)" in
-      arm64) PKG=cloudflared-linux-arm64.deb ;;
-      amd64) PKG=cloudflared-linux-amd64.deb ;;
-      *) PKG="" ;;
-    esac
-    if [ -n "$PKG" ]; then
-      curl -fsSL -o /tmp/cloudflared.deb "https://github.com/cloudflare/cloudflared/releases/latest/download/${PKG}" \
-        && $SUDO dpkg -i /tmp/cloudflared.deb >/dev/null && rm -f /tmp/cloudflared.deb
-    fi
-  fi
-  if command -v cloudflared >/dev/null; then
-    $SUDO systemctl enable --now binance-tunnel >/dev/null 2>&1
-    echo "==> Phone link service started (get the address with: bash deploy/botctl.sh link)"
-  else
-    echo "!!  Could not install cloudflared; the phone link is off (the bot is not affected)"
-  fi
-else
-  echo "    Phone link off: set DASHBOARD_TOKEN in .env first (it protects the dashboard)"
-fi
+# Phone access to the dashboard: see the separate home-wifi-share project.
 
 if [ "$REACH" -ne 0 ]; then
   exit 1
