@@ -94,7 +94,25 @@ python backtest.py --entry breakout --trail-atr 3 --rr 10    # one rule, full re
 dip in an uptrend) with two exits; in futures the mirror-image shorts are traded too (funding is not modelled). Each is measured against 200 runs of random entries that use
 the same exit, fees and risk rules and trade about as often. An entry rule has an edge only if it beats random
 entries in **several separate periods** (`--until`), not in one. These rules exist only in the backtest; the
-live bot still uses its scanner.
+live bot still uses its scanner (breakout can be paper traded, see below).
+
+## Breakout strategy (paper only)
+
+```bash
+python main.py --strategy breakout                    # run it
+python dashboard.py --strategy breakout --port 8051   # watch it
+python report.py --strategy breakout                  # results
+```
+
+A mechanical rule, no AI calls: after every hourly candle it checks the 20 most liquid USDT perpetuals and buys the
+first close above the 20-day high or shorts the first close below the 20-day low. Stop 1.5 ATR, then trailed 3 ATR
+behind the best price. Every risk limit applies unchanged. It keeps its own balance and files
+(`state-breakout.json`, ...), so it can paper trade next to the council bot.
+
+Backtest, three separate periods (Dec 2024 - Dec 2026, before funding fees): +8.1%, +8.3%, +21.1%, better than 83%,
+84% and 95% of random-entry runs, with drops of 17-29% from the peak (past the 15% drawdown pause, which was off).
+The same rule lost money in two of three periods on 4h charts. That is weak evidence, hence paper only: the bot
+refuses to run it on testnet or live.
 
 ## Performance report
 

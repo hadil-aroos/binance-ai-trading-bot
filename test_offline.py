@@ -2025,7 +2025,7 @@ def test_live_breakeven_trailing_and_time_stop():
     pos = bot.positions[0]
     px["v"] = pos["entry_price"] * 1.05
     bot.check_exits()
-    assert abs(pos["stop_loss"] - px["v"] * 0.98) < 1e-6, pos["stop_loss"]
+    assert abs(pos["stop_loss"] - (px["v"] - 0.02 * pos["entry_price"])) < 1e-6, pos["stop_loss"]
     s1 = pos["stop_loss"]
     px["v"] *= 0.99
     bot.check_exits()
@@ -2179,6 +2179,113 @@ def test_only_one_copy_can_run():
             time.sleep(0.1)
     else:
         raise AssertionError("the lock survived a killed process")
+
+
+class FakeCandleExchange:
+    """Serves synthetic candles the way Binance does at `now_ms`: the last one is still forming."""
+
+    def __init__(self, data):
+        self.data, self.now_ms = data, 0
+        self.markets = {s: {"active": True, "quote": "USDT", "swap": True, "linear": True, "settle": "USDT",
+                            "base": s.split("/")[0], "info": {"underlyingType": "COIN"}} for s in data}
+
+    def load_markets(self):
+        return self.markets
+
+    def fetch_tickers(self):
+        return {s: {"last": 1.0, "quoteVolume": 1e9, "percentage": 0.0} for s in self.data}
+
+    def fetch_ohlcv(self, symbol, timeframe="1h", limit=500, since=None):
+        df = self.data[symbol][0 if timeframe == "1h" else 1]
+        ms = df.index.as_unit("ms").asi8
+        n = int((ms <= self.now_ms).sum())
+        return [[int(ms[i]), *map(float, df.iloc[i][["open", "high", "low", "close", "volume"]])]
+                for i in range(max(n - limit, 0), n)]
+
+
+def test_breakout_strategy_matches_backtest():
+    import dataclasses
+    import tempfile
+    import breakout
+    import executor
+    import main as bot_main
+    from backtest import entry_signals, prepare
+    bot_main.make_executor = executor.make_executor
+    data = {"UP/USDT:USDT": _synthetic_candles(drift=0.0004), "DOWN/USDT:USDT": _synthetic_candles(drift=-0.0004, seed=11)}
+    start = data["UP/USDT:USDT"][0].index[80 * 24]
+    tmp = tempfile.mkdtemp()
+    cfg = futures_cfg(timeframe="1h", loop_minutes=60, leverage=20, max_leverage=50, min_leverage=10,
+                      risk_based_sizing=True, risk_per_trade_pct=0.01, max_risk_per_trade_pct=0.015,
+                      max_total_risk_pct=0.06, max_stop_loss_pct=0.03, mode="paper", llm_provider="gemini",
+                      gemini_api_key="", market_filter_symbol="BTC/USDT", paper_start_balance=1000,
+                      state_file=os.path.join(tmp, "state.json"), decisions_file=os.path.join(tmp, "decisions.jsonl"))
+    cfg.use_strategy("breakout")
+    cfg.use_strategy("breakout")                                         # applying it twice changes nothing
+    assert cfg.state_file.endswith("state-breakout.json") and cfg.decisions_file.endswith("decisions-breakout.jsonl")
+    assert cfg.live_file.endswith("live-breakout.json")
+
+    # every signal of the live code equals the backtest's, candle by candle
+    prep = prepare(cfg, data, start, log=lambda *a: None)
+    ex = FakeCandleExchange(data)
+    want = {t: sorted((r[1], r[2], round(r[0] - 1000, 9)) for r in sig["ranked"])
+            for t, sig in entry_signals(prep, "breakout").signals.items()}
+    hits = [t for t in want if want[t]]
+    quiet = [t for t in want if not want[t]][:40]
+    assert {side for t in hits for _, side, _ in want[t]} == {"long", "short"}
+    for t in hits + quiet:
+        ex.now_ms = int(t.timestamp() * 1000) + breakout.HOUR_MS + 20_000    # 20 s after this candle closed
+        _, got, checked = breakout.find_signals(ex, cfg, ex.now_ms)
+        assert checked == 2 and sorted((s["symbol"], s["side"], round(s["strength"], 9)) for s in got) == want[t], t
+
+    # the bot: opens without any AI client, stop 1.5 ATR / trail 3 ATR, through the normal risk rules
+    real_ex, bot_main.make_data_exchange = bot_main.make_data_exchange, lambda c: ex
+    try:
+        bot = bot_main.Bot(cfg)
+        assert bot.client is None and bot.judge_client is None
+        bot.executor.ex = None
+        t = hits[0]
+        sym, side, _ = want[t][0]
+        close = float(data[sym][0].loc[t, "close"])
+        bot.executor.price = lambda symbol=None: close
+        ex.now_ms = int(t.timestamp() * 1000) + breakout.HOUR_MS
+        bot.breakout_cycle(ex.now_ms + 11 * 60_000)                      # 11 min late: skipped, not chased
+        assert not bot.positions
+        bot.state.pop("breakout_candle")
+        bot.breakout_cycle(ex.now_ms + 20_000)
+        assert len(bot.positions) == 1, bot.state["recent_decisions"]
+        pos, d = bot.positions[0], 1 if side == "long" else -1
+        i = prep.series[sym].pos[t]
+        atr = prep.series[sym].atr[i]
+        assert pos["side"] == side and pos["trail_atr"] == 3.0
+        assert abs(abs(close - pos["stop_loss"]) - 1.5 * atr) < 1e-3 * atr
+        assert pos["risk_pct"] <= cfg.max_risk_per_trade_pct
+        bot.breakout_cycle(ex.now_ms + 40_000)                           # the same candle is never traded twice
+        assert len(bot.positions) == 1
+        stop = pos["stop_loss"]
+        bot.executor.price = lambda symbol=None: close + d * 4 * atr     # 4 ATR in profit: stop 3 ATR behind
+        bot.check_exits()
+        assert abs(pos["stop_loss"] - (close + d * atr)) < 2e-3 * atr and (pos["stop_loss"] - stop) * d > 0
+        bot.executor.price = lambda symbol=None: close
+        bot.check_exits()
+        assert not bot.positions and bot.state["trades"][-1]["exit_reason"] == "stop loss hit"
+        bot.state["halted"] = {"drawdown_pct": 20}                       # the drawdown pause blocks it as well
+        bot.state.pop("breakout_candle")
+        bot.state["cooldowns"] = {}
+        bot.breakout_cycle(ex.now_ms + 20_000)
+        assert not bot.positions and "drawdown" in bot.state["recent_decisions"][-1]["note"]
+        import dashboard
+        assert dashboard.read_meetings(cfg.decisions_file)[0]["executed"] in ("BUY", "SHORT")
+
+        # paper only, futures 1h only
+        for kw in ({"mode": "live", "confirm_live": bot_main.LIVE_PHRASE}, {"mode": "testnet"},
+                   {"market_type": "spot"}, {"timeframe": "4h"}):
+            try:
+                bot_main.Bot(dataclasses.replace(cfg, **kw))
+                raise AssertionError(f"breakout started with {kw}")
+            except SystemExit as exc:
+                assert "breakout strategy" in str(exc)
+    finally:
+        bot_main.make_data_exchange = real_ex
 
 
 if __name__ == "__main__":

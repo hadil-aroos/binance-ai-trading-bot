@@ -161,6 +161,26 @@ class Config:
     # --- files ---
     state_file: str = _env("STATE_FILE", "state.json")
     decisions_file: str = _env("DECISIONS_FILE", "decisions.jsonl")
+    # council = scanner + AI agents; breakout = the mechanical rule in breakout.py (paper only)
+    strategy: str = _env("STRATEGY", "council").lower()
+
+    def use_strategy(self, name=None):
+        """Pick the strategy. Breakout keeps its own files (state-breakout.json, ...), so its balance and trades
+        never mix with the council's and both can paper trade at the same time."""
+        self.strategy = (name or self.strategy).lower()
+        if self.strategy not in ("council", "breakout"):
+            raise SystemExit("STRATEGY must be council or breakout")
+        if self.strategy == "breakout":
+            for field in ("state_file", "decisions_file"):
+                root, ext = os.path.splitext(getattr(self, field))
+                if not root.endswith("-breakout"):
+                    setattr(self, field, f"{root}-breakout{ext}")
+        return self
+
+    @property
+    def live_file(self) -> str:
+        name = "live-breakout.json" if self.strategy == "breakout" else "live.json"
+        return os.path.join(os.path.dirname(os.path.abspath(self.state_file)), name)
 
     @property
     def base_asset(self) -> str:

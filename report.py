@@ -250,8 +250,9 @@ def main():
     ap.add_argument("--stop-atr", type=float, help="replay stop in ATRs (default MIN_STOP_ATR)")
     ap.add_argument("--rr", type=float, help="replay target in R after fees (default MIN_REWARD_RISK + 0.5)")
     ap.add_argument("--json", help="also write the report to this JSON file")
+    ap.add_argument("--strategy", choices=("council", "breakout"), help="which bot to report on (default STRATEGY)")
     args = ap.parse_args()
-    cfg = Config()
+    cfg = Config().use_strategy(args.strategy)
     trades, decisions = load(cfg, args.mode, args.days)
     ts = trade_stats(trades, decisions)
     jv = None

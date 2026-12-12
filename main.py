@@ -18,6 +18,7 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 
+import breakout
 from agents import run_council
 from config import Config
 from executor import OrderRejected, make_executor
@@ -123,13 +124,19 @@ class Bot:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.state = load_state(cfg.state_file)
-        self.live_file = os.path.join(os.path.dirname(os.path.abspath(cfg.state_file)), "live.json")
+        self.live_file = cfg.live_file
         self.live_state = {"phase": "starting", "since": now_iso()}
         self.data_ex = make_data_exchange(cfg)
-        self.client = make_client(cfg)
+        mechanical = cfg.strategy == "breakout"
+        if mechanical:
+            if cfg.mode != "paper":
+                raise SystemExit("The breakout strategy is paper-only: it has not been proven on new data yet.")
+            if not cfg.is_futures or cfg.timeframe != "1h":
+                raise SystemExit("The breakout strategy needs MARKET_TYPE=futures and TIMEFRAME=1h (what was tested).")
+        self.client = None if mechanical else make_client(cfg)
         # the Judge never falls back to the weakest model; if its models are unavailable it holds
         self.judge_client = (make_client(cfg, fallbacks=cfg.judge_fallback_models)
-                             if cfg.llm_provider == "gemini" else self.client)
+                             if cfg.llm_provider == "gemini" and not mechanical else self.client)
         self._base_client = self.client
         self.memo = {}  # still-valid analyst reports per pair, reused between meetings (saves AI quota)
         self.cycle_opens = 0
@@ -151,9 +158,12 @@ class Bot:
                if cfg.risk_based_sizing else f"{cfg.leverage}x")
         market = (f"FUTURES {lev} isolated, {'long+short' if cfg.allow_shorts else 'long only'}"
                   if cfg.is_futures else "SPOT long-only")
-        log(f"Bot started | mode={cfg.mode} | {market} | {where} | {cfg.timeframe} | council every {cfg.loop_minutes} min "
+        how = (f"BREAKOUT strategy (no AI), {breakout.PAIRS} most liquid pairs, checked after every hourly candle"
+               if mechanical else f"{where} | {cfg.timeframe} | council every {cfg.loop_minutes} min")
+        log(f"Bot started | mode={cfg.mode} | {market} | {how} "
             f"| max {cfg.max_open_positions} positions, {cfg.max_total_exposure_pct:.0%} total exposure "
-            f"| AI: {cfg.llm_provider} ({cfg.analyst_model} / judge {cfg.judge_model})")
+            + (f"| state: {cfg.state_file}" if mechanical else
+               f"| AI: {cfg.llm_provider} ({cfg.analyst_model} / judge {cfg.judge_model})"))
         self.notify = Notifier(cfg, log)
         if cfg.mode != "paper":
             if not getattr(self.executor, "exchange_stops", False):
@@ -161,7 +171,7 @@ class Bot:
                     "on Binance)")
             self.reconcile()
         self.notify.send(f"Bot started: {market}, {len(self.positions)} open position(s), "
-                         f"council every {cfg.loop_minutes} min")
+                         + ("breakout strategy" if mechanical else f"council every {cfg.loop_minutes} min"))
 
     # ---------- live status for the dashboard (what the council is doing right now) ----------
     def live(self, phase=None, reset=False, **fields):
@@ -240,6 +250,7 @@ class Bot:
             "order_id": fill.get("order_id"),
             # for automatic trade management (BREAKEVEN_R / TRAIL_ATR / MAX_HOLD_HOURS)
             "initial_stop": a["stop_loss"], "entry_atr_pct": a.get("atr_pct"), "best_price": fill["price"],
+            "trail_atr": a.get("trail_atr"),   # set by a strategy with its own trailing stop, else TRAIL_ATR
         })
         pos = self.positions[-1]
         self.state["daily"]["trades"] += 1
@@ -392,7 +403,8 @@ class Bot:
         """BREAKEVEN_R / TRAIL_ATR: tighten the stop in the trade's favour (never loosen it).
         Positions that were scaled into (ADD) keep their stop unchanged, as the ADD rules require."""
         cfg = self.cfg
-        if not (cfg.breakeven_r > 0 or cfg.trail_atr > 0) or pos.get("adds"):
+        trail_atr = pos.get("trail_atr") or cfg.trail_atr
+        if not (cfg.breakeven_r > 0 or trail_atr > 0) or pos.get("adds"):
             return False
         d = -1 if pos.get("side") == "short" else 1
         entry, stop = pos["entry_price"], pos["stop_loss"]
@@ -407,8 +419,8 @@ class Bot:
             if (be - target) * d > 0:
                 target = be
         atr_pct = pos.get("entry_atr_pct")
-        if cfg.trail_atr > 0 and atr_pct:
-            trail = best * (1 - d * cfg.trail_atr * atr_pct / 100)
+        if trail_atr > 0 and atr_pct:
+            trail = best - d * trail_atr * entry * atr_pct / 100
             # only move in steps of >= 0.25 ATR, so Binance orders are not replaced on every tick
             if (trail - target) * d > max(entry * atr_pct / 100 * 0.25, 0):
                 target = trail
@@ -425,7 +437,7 @@ class Bot:
             if pos["stop_loss"] != target:
                 return True   # the old order filled meanwhile (spot OCO); the exchange sync records the close
         pos["stop_loss"] = target
-        why = "trailing" if cfg.trail_atr > 0 and target != entry * (1 + d * 2 * cfg.trade_fee_rate) else "breakeven"
+        why = "trailing" if trail_atr > 0 and target != entry * (1 + d * 2 * cfg.trade_fee_rate) else "breakeven"
         log(f"STOP MOVED ({why}) {pos['symbol']}: {old:.6g} -> {target:.6g} (price {price:.6g})")
         return True
 
@@ -896,7 +908,103 @@ class Bot:
                                  key="exits", every_seconds=1800)
             self._stop.wait(self.cfg.check_seconds)
 
+    # ---------- breakout strategy (mechanical, no AI) ----------
+    def breakout_cycle(self, now_ms=None):
+        """Trade the hourly candle that has just closed, once. Same steps as the backtest: the strongest signals
+        go through the normal risk rules. Open positions are left to the exit watcher (stop, trail, target)."""
+        cfg = self.cfg
+        now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+        candle = now_ms // breakout.HOUR_MS * breakout.HOUR_MS
+        if self.state.get("breakout_candle") == candle:
+            return
+        self.roll_daily()
+        self.check_drawdown()
+        late = (now_ms - candle) / 60_000
+        if late > breakout.MAX_LATE_MINUTES:   # e.g. the bot was started or the PC woke up mid-hour
+            with self.lock:
+                self.state["breakout_candle"] = candle
+                save_state(cfg.state_file, self.state)
+            return
+        self.live("scanning", reset=True)
+        _, signals, checked = breakout.find_signals(self.data_ex, cfg, now_ms, log=log)
+        if not checked:
+            log("Breakout: no pair had its latest hourly candle yet; trying again")
+            return
+        with self.lock:
+            self.state["breakout_candle"] = candle
+            held = {p["symbol"] for p in self.positions}
+            picks = [s for s in signals if s["symbol"] not in held][:breakout.MAX_CANDIDATES]
+            log(f"Breakout: {checked} pairs checked, " + (", ".join(
+                f"{s['symbol']} {s['side'].upper()} ({s['strength']:.2%} beyond)" for s in signals) or "no new breakout"))
+            opened = 0
+            for s in picks:
+                if opened >= cfg.max_new_per_cycle:
+                    break
+                opened += self._take_breakout(s)
+            save_state(cfg.state_file, self.state)
+
+    def _take_breakout(self, s):
+        cfg = self.cfg
+        scfg = self.for_symbol(s["symbol"])
+        price = self.executor.price(s["symbol"])
+        market = {"change_24h_pct": s["change_24h_pct"],
+                  "indicators": {cfg.timeframe: {"atr_pct": s["atr_pct"], "rsi14": s["rsi14"]}}}
+        if cfg.market_filter:
+            market["market_regime"] = self.market_regime()
+        if cfg.max_correlated > 0:
+            market["correlated_open"] = self.correlated_open(scfg, s["side"])
+        decision = breakout.decision_for(s, price, cfg)
+        equity = self.equity({s["symbol"]: price})
+        approved, note = self.risk.check(decision, price, self.state, equity, symbol=s["symbol"], council=None,
+                                         market=market)
+        if approved["action"] in ("BUY", "SHORT"):
+            try:
+                self.open_position({**approved, "atr_pct": s["atr_pct"], "trail_atr": breakout.TRAIL_ATR}, price,
+                                   decision, scfg, equity)
+            except OrderRejected as exc:
+                note += f" | order not placed: {exc}"
+                approved = {"action": "HOLD"}
+        log(f"  {s['symbol']}: {note}")
+        self.state["recent_decisions"] = (self.state["recent_decisions"] + [{
+            "time": now_iso(), "symbol": s["symbol"], "price": price, "judge_action": decision["action"],
+            "executed": approved["action"], "note": note}])[-20:]
+        append_jsonl(cfg.decisions_file, {"time": now_iso(), "type": "breakout", "price": price, "mode": cfg.mode,
+                                          "symbol": s["symbol"], "equity": round(self.equity(), 4), "signal": s,
+                                          "council": {"judge": decision}, "risk_note": note, "executed": approved})
+        return approved["action"] in ("BUY", "SHORT")
+
+    def run_breakout_forever(self):
+        self._stop = threading.Event()
+        threading.Thread(target=self._exit_watcher, name="exit-watcher", daemon=True).start()
+        last_beat, last_tick, retry_at = 0.0, time.time(), 0.0
+        log("Waiting for the next hourly candle to close. Most hours have no breakout; that is normal.")
+        try:
+            while True:
+                now = time.time()
+                if now - last_tick > 300:
+                    log(f"WOKE UP after {(now - last_tick) / 60:.0f} min without running (PC asleep?). Stops were not "
+                        "watched meanwhile, and breakouts in that time were missed.")
+                last_tick = now
+                if now % 3600 >= 5 and now >= retry_at:   # a few seconds for Binance to publish the closed candle
+                    try:
+                        self.breakout_cycle()
+                        retry_at = now + 15
+                    except Exception as exc:
+                        retry_at = now + 60
+                        log(f"NETWORK: breakout check failed ({type(exc).__name__}); retrying in a minute"
+                            if is_network_error(exc) else "ERROR in breakout check:\n" + traceback.format_exc())
+                        self.notify.send(f"Error in breakout check: {type(exc).__name__}", key="cycle", every_seconds=3600)
+                if self.live_state.get("phase") != "idle" or now - last_beat >= 60:
+                    nxt = datetime.fromtimestamp((now // 3600 + 1) * 3600, timezone.utc).isoformat(timespec="seconds")
+                    self.live("idle" if self.live_state.get("phase") != "idle" else None, next_cycle=nxt, next_scan=nxt)
+                    last_beat = now
+                time.sleep(5)
+        finally:
+            self._stop.set()
+
     def run_forever(self):
+        if self.cfg.strategy == "breakout":
+            return self.run_breakout_forever()
         self._stop = threading.Event()
         watcher = threading.Thread(target=self._exit_watcher, name="exit-watcher", daemon=True)
         watcher.start()  # first check runs immediately, so a restart re-protects open positions at once
@@ -979,9 +1087,11 @@ def main():
     ap.add_argument("--telegram-chat-id", action="store_true", help="print chat ids that messaged your Telegram bot")
     ap.add_argument("--resume", action="store_true",
                     help="lift a drawdown-limit pause (MAX_DRAWDOWN_PCT) and reset the peak, then run as usual")
+    ap.add_argument("--strategy", choices=["council", "breakout"],
+                    help="breakout: the mechanical rule in breakout.py, paper only, with its own state file")
     args = ap.parse_args()
 
-    cfg = Config()
+    cfg = Config().use_strategy(args.strategy)
     if args.mode:
         cfg.mode = args.mode
     if args.market:
@@ -1029,7 +1139,7 @@ def main():
     try:
         if args.once:
             bot.check_exits()
-            bot.run_cycle()
+            bot.breakout_cycle() if cfg.strategy == "breakout" else bot.run_cycle()
         else:
             bot.run_forever()
     except KeyboardInterrupt:

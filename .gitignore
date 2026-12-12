@@ -9,5 +9,7 @@ state-*.json
 decisions-*.jsonl
 live.json
 live.json.tmp
+live-*.json
+*.json.tmp
 backtest_data/
 backtest_results/

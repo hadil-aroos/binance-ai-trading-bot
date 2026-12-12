@@ -206,7 +206,7 @@ def build_payload(cfg):
         equity = meetings[-1].get("equity") if meetings else None
     exposure = sum(p["cost"] for p in positions) / equity * 100 if equity else None
     open_risk = sum(p["risk_to_stop"] for p in positions) / equity * 100 if equity else None
-    live = _read_json(os.path.join(os.path.dirname(os.path.abspath(cfg.state_file)), "live.json"), {})
+    live = _read_json(cfg.live_file, {})
     equity_curve = [{"t": m["time"], "v": m["equity"]} for m in meetings if m.get("equity") is not None]
 
     wins = [t for t in trades if (t.get("pnl") or 0) > 0]
@@ -310,8 +310,9 @@ def main():
     ap.add_argument("--port", type=int, default=int(os.getenv("DASHBOARD_PORT", "8050")))
     # This PC only. Phones: see home-wifi-share (key-protected gateway in front of this port).
     ap.add_argument("--host", default=os.getenv("DASHBOARD_HOST", "127.0.0.1"))
+    ap.add_argument("--strategy", choices=("council", "breakout"), help="which bot to show (default STRATEGY)")
     args = ap.parse_args()
-    Handler.cfg = Config()
+    Handler.cfg = Config().use_strategy(args.strategy)
     Handler.token = os.getenv("DASHBOARD_TOKEN", "").strip()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"Dashboard on http://127.0.0.1:{args.port}  (Ctrl+C to stop)", flush=True)

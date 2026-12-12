@@ -46,6 +46,7 @@ import ccxt
 import numpy as np
 import pandas as pd
 
+from breakout import breakout_strength
 from config import Config
 from market_data import add_indicators, make_data_exchange
 from risk import RiskManager, return_correlation
@@ -567,10 +568,7 @@ def _rule_strength(sr, rule, side):
     """Signal strength per candle (NaN = no signal) of one entry rule; shorts are the mirror image."""
     c, up = sr.ltf["close"], side == "long"
     if rule == "breakout":
-        n = 20 * sr.per_day
-        level = (sr.ltf["high"].rolling(n).max() if up else sr.ltf["low"].rolling(n).min()).shift(1)
-        beyond = (c > level) if up else (c < level)
-        return (c / level - 1).abs().where(beyond & ~beyond.shift(1, fill_value=False)).to_numpy()
+        return breakout_strength(sr.ltf, sr.per_day, side).to_numpy()   # the same code the bot runs
     if rule == "strength":
         ret = c / c.shift(30 * sr.per_day) - 1
         return (ret.where(ret > 0) if up else (-ret).where(ret < 0)).to_numpy()

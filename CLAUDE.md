@@ -94,6 +94,10 @@ agents debate every trade (Gemini by default, Claude optional). `MARKET_TYPE` pi
   meeting mechanically (in R) to compare what the Judge took vs skipped.
 - Circuit breaker: `Bot.check_drawdown` (each cycle) sets `state["halted"]` when equity falls MAX_DRAWDOWN_PCT
   below `state["peak_equity"]`; RiskManager then refuses opens/adds until `main.py --resume`. Never auto-resume.
+- `breakout.py` + `Bot.breakout_cycle` / `run_breakout_forever` (`--strategy breakout`, `Config.use_strategy`):
+  mechanical 1h futures rule, no AI clients, own `-breakout` state/decisions/live files. PAPER ONLY (enforced in
+  `Bot.__init__`): do not lift that unless the user explicitly asks. The backtest imports `breakout_strength` from
+  it, and a test checks both give identical signals. Do not tune its constants while the paper test runs.
 - `main.lock_state`: OS-level lock on `<STATE_FILE>.lock`, taken in `main()` before `Bot(cfg)`, so only one copy
   trades per state file. Keep it ahead of anything that writes state or places orders.
 - `MARKET_FILTER`: `Bot.market_regime()` (BTC higher-TF trend via `scanner.market_regime`) goes into
