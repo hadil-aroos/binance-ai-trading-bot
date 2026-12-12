@@ -24,6 +24,19 @@ def open_risk_pct(positions, equity, fee_rate=0.0):
     return total / max(equity, 1e-9)
 
 
+def return_correlation(closes_a, closes_b):
+    """Correlation of two price series' period returns (aligned on their last common points), or None."""
+    import numpy as np
+    n = min(len(closes_a), len(closes_b))
+    if n < 30:
+        return None
+    a = np.diff(np.log(np.asarray(closes_a[-n:], dtype=float)))
+    b = np.diff(np.log(np.asarray(closes_b[-n:], dtype=float)))
+    if a.std() == 0 or b.std() == 0:
+        return None
+    return float(np.corrcoef(a, b)[0, 1])
+
+
 def _num(x):
     try:
         return float(x)
@@ -74,6 +87,17 @@ class RiskManager:
                 return self._hold(f"{verb} rejected: max trades per day reached")
             if daily["realized_pnl"] <= -cfg.daily_loss_limit_pct * max(daily.get("start_equity") or equity, 1e-9):
                 return self._hold(f"{verb} rejected: daily loss limit hit, trading paused until tomorrow (UTC)")
+            halted = state.get("halted")
+            if halted:
+                return self._hold(f"{verb} rejected: trading paused after a {halted.get('drawdown_pct', '?')}% drawdown "
+                                  "from the peak (restart with: python main.py --resume)")
+            why = self._against_market(side, market)
+            if why:
+                return self._hold(f"{verb} rejected: {why}")
+            corr = (market or {}).get("correlated_open")
+            if cfg.max_correlated > 0 and corr is not None and corr >= cfg.max_correlated:
+                return self._hold(f"{verb} rejected: already {corr} open {side}(s) moving with this pair "
+                                  f"(correlation > {cfg.correlation_threshold}, max {cfg.max_correlated})")
 
             conf = _num(decision.get("confidence")) or 0
             if conf < cfg.min_confidence:
@@ -114,7 +138,7 @@ class RiskManager:
 
             if cfg.is_futures and cfg.risk_based_sizing:
                 return self._risk_sized(verb, side, decision, price, sl, tp, stop_dist, fees, rr, conf,
-                                        equity, positions, room)
+                                        equity, positions, room, self._streak_mult(state))
 
             if cfg.is_futures:
                 # the stop must trigger well before the exchange would liquidate the position
@@ -126,7 +150,7 @@ class RiskManager:
             size = _num(decision.get("position_size_pct")) or 0
             if size > 1:  # model answered in percent instead of a fraction
                 size /= 100
-            size = min(size, cfg.max_position_pct)
+            size = min(size, cfg.max_position_pct) * self._streak_mult(state)
             capped = size > room
             size = min(size, room)
             if size <= 0:
@@ -173,7 +197,8 @@ class RiskManager:
         return self._hold("Judge chose HOLD")
 
     # ------------------------------------------------------------------ futures risk-based sizing
-    def _risk_sized(self, verb, side, decision, price, sl, tp, stop_dist, fees, rr, conf, equity, positions, room):
+    def _risk_sized(self, verb, side, decision, price, sl, tp, stop_dist, fees, rr, conf, equity, positions, room,
+                    streak_mult=1.0):
         """Size from the $ risk budget; pick the leverage; lower it until liquidation is far behind the stop."""
         cfg = self.cfg
         # 1. risk budget for this trade (fraction of equity lost if the stop is hit, fees included)
@@ -182,7 +207,7 @@ class RiskManager:
             risk = cfg.risk_per_trade_pct
         if risk > 1:  # answered in percent
             risk /= 100
-        risk = min(max(risk, MIN_RISK), cfg.max_risk_per_trade_pct)
+        risk = min(max(risk, MIN_RISK), cfg.max_risk_per_trade_pct) * streak_mult
         open_risk = open_risk_pct(positions, equity, cfg.trade_fee_rate)
         risk_room = cfg.max_total_risk_pct - open_risk
         if risk_room < MIN_RISK:
@@ -254,6 +279,27 @@ class RiskManager:
                 return f"bull case stronger ({bc:.2f} vs bear {sc:.2f})"
         return None
 
+    def _streak_mult(self, state):
+        """LOSS_STREAK_N: smaller positions after a run of losses (until the next win)."""
+        cfg = self.cfg
+        if cfg.loss_streak_n > 0 and (state.get("loss_streak") or 0) >= cfg.loss_streak_n:
+            return min(max(cfg.loss_streak_size_mult, 0.0), 1.0)
+        return 1.0
+
+    # ------------------------------------------------------------------ market direction
+    def _against_market(self, side, market):
+        """MARKET_FILTER: most coins move with BTC, so don't buy while it falls or short while it rises."""
+        cfg = self.cfg
+        if not cfg.market_filter:
+            return None
+        regime = (market or {}).get("market_regime")
+        name = f"{cfg.market_filter_symbol.split('/')[0]} {cfg.higher_timeframe}"
+        if regime == "down" and side == "long":
+            return f"market filter: {name} is in a downtrend (no new longs)"
+        if regime == "up" and side == "short":
+            return f"market filter: {name} is in an uptrend (no new shorts)"
+        return None
+
     # ------------------------------------------------------------------ noise and chasing
     def _noise_or_chase(self, side, stop_dist, market):
         """Stops inside normal hourly noise get hit for nothing; entries after a big move catch the bounce."""
@@ -287,6 +333,8 @@ class RiskManager:
             return self._hold(f"ADD rejected: already added {pos.get('adds', 0)} time(s) (max {cfg.max_adds})")
         if daily["realized_pnl"] <= -cfg.daily_loss_limit_pct * max(daily.get("start_equity") or equity, 1e-9):
             return self._hold("ADD rejected: daily loss limit hit")
+        if state.get("halted"):
+            return self._hold("ADD rejected: trading paused after the drawdown limit was hit")
         entry, stop = pos["entry_price"], pos["stop_loss"]
         losing = price > entry if side == "short" else price < entry
         if not losing:

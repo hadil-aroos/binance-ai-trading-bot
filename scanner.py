@@ -70,6 +70,26 @@ def _trend(row):
     return 0
 
 
+def market_regime(htf):
+    """'up' / 'down' / 'mixed' for a market-leader pair (e.g. BTC) from its CLOSED higher-TF candles with
+    indicators: up = price > EMA50 > EMA200, down = price < EMA50 < EMA200."""
+    if htf is None or len(htf) < 60 or np.isnan(htf["ema200"].iloc[-1]):
+        return None
+    return {1: "up", -1: "down", 0: "mixed"}[_trend(htf.iloc[-1])]
+
+
+def range_setup(ltf, htf):
+    """RANGE mode (mean reversion), the opposite of the trend scanner: in a sideways market buy a stretch to
+    the lower Bollinger band with RSI < 35 and target the middle band. Returns (score, target) or (0, None).
+    Only when BOTH timeframes are mixed (no trend): in a real downtrend a 'cheap' price keeps getting cheaper."""
+    lr, hr = ltf.iloc[-1], htf.iloc[-1]
+    if _trend(hr) != 0 or _trend(lr) != 0 or np.isnan(lr["bb_lower"]):
+        return 0.0, None
+    if lr["rsi"] >= 35 or lr["close"] > lr["bb_lower"] * 1.002:
+        return 0.0, None
+    return round(3.0 + (35 - lr["rsi"]) / 10, 2), float(lr["bb_mid"])
+
+
 def score_pair(ltf, htf, change_24h, max_stop_pct, chase_pct=15.0, min_stop_atr=1.2):
     """Return (score, reasons, facts) for a long setup. Higher = better long candidate."""
     score, why = 0.0, []

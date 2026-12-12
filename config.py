@@ -82,7 +82,30 @@ class Config:
     min_confidence: float = float(_env("MIN_CONFIDENCE", "0.65"))
     max_stop_loss_pct: float = float(_env("MAX_STOP_LOSS_PCT", "0.03"))    # max distance entry -> stop
     min_reward_risk: float = float(_env("MIN_REWARD_RISK", "1.5"))
+    # spot testnet/live: keep a real OCO (stop + target) sell order on Binance so exits survive the bot going down
+    spot_exchange_stops: bool = _env("SPOT_EXCHANGE_STOPS", "true").lower() in ("1", "true", "yes")
+    # only used when a pair does not allow market stop orders: the stop becomes a limit sell this far below it
+    spot_stop_limit_slippage: float = float(_env("SPOT_STOP_LIMIT_SLIPPAGE", "0.005"))
     daily_loss_limit_pct: float = float(_env("DAILY_LOSS_LIMIT_PCT", "0.03"))
+    # circuit breaker: equity this far below its peak pauses NEW trades until `python main.py --resume`
+    # (open positions keep their stops and are still managed). 0 = off.
+    max_drawdown_pct: float = float(_env("MAX_DRAWDOWN_PCT", "0.15"))
+    # market-direction filter: no new longs while MARKET_FILTER_SYMBOL is in a downtrend on HIGHER_TIMEFRAME
+    # (price < EMA50 < EMA200), no new shorts while it is in an uptrend
+    market_filter: bool = _env("MARKET_FILTER", "false").lower() in ("1", "true", "yes")
+    market_filter_symbol: str = _env("MARKET_FILTER_SYMBOL", "BTC/USDT")
+    # COUNCIL=lean: one analyst call + the Judge (2 AI calls) instead of 4 agents + Judge + second look
+    council_mode: str = _env("COUNCIL", "full").lower()
+    # --- trade management (enforced by the exit watcher; all 0 = off) ---
+    breakeven_r: float = float(_env("BREAKEVEN_R", "0"))         # move the stop to entry+fees once +N R
+    trail_atr: float = float(_env("TRAIL_ATR", "0"))             # trail the stop N x the entry ATR behind the best price
+    max_hold_hours: float = float(_env("MAX_HOLD_HOURS", "0"))   # close trades older than this ("time stop")
+    # losing-streak brake: after N losses in a row, new positions use this fraction of the normal size
+    loss_streak_n: int = int(_env("LOSS_STREAK_N", "0"))
+    loss_streak_size_mult: float = float(_env("LOSS_STREAK_SIZE_MULT", "0.5"))
+    # correlation limit: at most N open positions (same side) whose hourly returns correlate above the threshold
+    max_correlated: int = int(_env("MAX_CORRELATED", "0"))
+    correlation_threshold: float = float(_env("CORRELATION_THRESHOLD", "0.7"))
     max_trades_per_day: int = int(_env("MAX_TRADES_PER_DAY", "4"))
     max_open_positions: int = int(_env("MAX_OPEN_POSITIONS", "3"))                 # different pairs at once
     max_total_exposure_pct: float = float(_env("MAX_TOTAL_EXPOSURE_PCT", "0.30"))  # all positions together
@@ -229,6 +252,17 @@ class Config:
             "no_chasing": (f"no short after a 24h drop beyond -{self.chase_max_24h_pct}% with 1h RSI < {self.chase_rsi}; "
                            f"no long after a 24h rise beyond +{self.chase_max_24h_pct}% with 1h RSI > {100 - self.chase_rsi}"),
             "daily_loss_limit_pct": self.daily_loss_limit_pct,
+            "max_drawdown_from_peak_pct": self.max_drawdown_pct or None,
+            **({"loss_streak_brake": f"after {self.loss_streak_n} losses in a row new positions are sized "
+                                     f"x{self.loss_streak_size_mult}"} if self.loss_streak_n > 0 else {}),
+            **({"correlation_limit": f"at most {self.max_correlated} open same-side positions with hourly return "
+                                     f"correlation above {self.correlation_threshold}"} if self.max_correlated > 0 else {}),
+            **({"automatic_trade_management": {k: v for k, v in (
+                ("stop_to_breakeven_at_R", self.breakeven_r), ("trailing_stop_atr", self.trail_atr),
+                ("time_stop_hours", self.max_hold_hours)) if v}}
+               if (self.breakeven_r or self.trail_atr or self.max_hold_hours) else {}),
+            **({"market_filter": (f"no new longs while {self.market_filter_symbol} is in a {self.higher_timeframe} "
+                                  "downtrend, no new shorts while it is in an uptrend")} if self.market_filter else {}),
             "max_trades_per_day": self.max_trades_per_day,
             "fee_rate_per_side": self.trade_fee_rate,
         }

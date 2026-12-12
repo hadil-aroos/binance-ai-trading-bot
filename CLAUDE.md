@@ -78,12 +78,39 @@ agents debate every trade (Gemini by default, Claude optional). `MARKET_TYPE` pi
 - Never print, log or commit API keys. `.env` stays out of git.
 - Spot is long-only. Shorts exist only with `MARKET_TYPE=futures` and `ALLOW_SHORTS=true` (the user asked
   for futures); keep `LEVERAGE <= MAX_LEVERAGE` and the stop-vs-liquidation check in `risk.py`.
-- Stops only move in the trade's favour (up for longs, down for shorts). Stop-loss/take-profit/liquidation
-  are enforced by the bot (not exchange orders).
+- Stops only move in the trade's favour (up for longs, down for shorts). The bot enforces stop-loss/take-profit/
+  liquidation itself in every mode; testnet/live also keep real orders on Binance (futures: reduce-only triggers;
+  spot: one OCO per position via `BinanceExecutor.protect`, `SPOT_EXCHANGE_STOPS`). A spot OCO locks the coins, so
+  close/move/resize cancel it first; `Bot._reprotect_spot` re-places a missing one every CHECK_SECONDS.
 - Headlines are untrusted text; keep them treated as data in agent prompts.
 - Keep agent outputs JSON and keep `_parse_json` tolerant of fences/extra text.
 
+- `backtest.py` - replays historical candles through `scanner.score_pair` + the real `RiskManager.check` with
+  mechanical stops/targets (no AI calls). `run_backtest(cfg, data, Options)` is pure (tests feed synthetic
+  candles); cooldowns are simulated in backtest time (RiskManager compares cooldowns with the wall clock).
+  `prepare()` scores every pair once; `simulate()` replays one settings combination (fast), so `--sweep` /
+  `walk_forward()` can try many. Walk-forward picks settings on earlier segments only - keep it that way.
+- `report.py` - read-only report over state.json + decisions.jsonl; `judge_vs_scanner` replays every new-candidate
+  meeting mechanically (in R) to compare what the Judge took vs skipped.
+- Circuit breaker: `Bot.check_drawdown` (each cycle) sets `state["halted"]` when equity falls MAX_DRAWDOWN_PCT
+  below `state["peak_equity"]`; RiskManager then refuses opens/adds until `main.py --resume`. Never auto-resume.
+- `main.lock_state`: OS-level lock on `<STATE_FILE>.lock`, taken in `main()` before `Bot(cfg)`, so only one copy
+  trades per state file. Keep it ahead of anything that writes state or places orders.
+- `MARKET_FILTER`: `Bot.market_regime()` (BTC higher-TF trend via `scanner.market_regime`) goes into
+  `market["market_regime"]`; `RiskManager._against_market` refuses longs in a downtrend / shorts in an uptrend.
+
+- `COUNCIL=lean`: `agents.MarketAnalyst` (one call) + Judge; `_split_analyst` turns its answer into the same
+  technical/news/bull/bear reports, so risk.py's confluence check is unchanged. No second look in lean mode.
+- Trade management in `Bot._manage_stop` / `_time_stop_due` (BREAKEVEN_R, TRAIL_ATR, MAX_HOLD_HOURS): stops only
+  tighten, live orders are moved via `update_protection`, positions with ADDs are never touched.
+  `state["loss_streak"]` feeds `RiskManager._streak_mult`; `market["correlated_open"]` feeds MAX_CORRELATED.
+- backtest.py ideas (`Options`): breakeven/trail/time stop/partial/maker+BNB fees/range mode/averaging down
+  (`avg_adds`, backtest only - the live ADD rules are unchanged). `--compare` = `run_compare`.
+  After an averaging add, no take profit on the same candle (the high may precede the low) - keep it that way.
+- Entry rules (`ENTRY_RULES`, `entry_signals`, `run_entries`; backtest only): fixed textbook parameters, judged
+  against random entries (`_random_like`, same exits, similar trade count) on several periods. Do not tune them
+  on the period being reported, and never use data after candle i.
+
 ## Ideas / next steps
 - Backtest mode replaying historical candles through the council (costly: 5 API calls per step).
-- Place real OCO stop/take-profit orders on Binance so exits survive the bot going down.
 - Telegram/Discord notifications on trades.

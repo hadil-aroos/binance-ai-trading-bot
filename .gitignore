@@ -1,6 +1,7 @@
 .env
 state.json
 state.json.tmp
+*.lock
 decisions.jsonl
 __pycache__/
 .venv/
@@ -8,3 +9,5 @@ state-*.json
 decisions-*.jsonl
 live.json
 live.json.tmp
+backtest_data/
+backtest_results/

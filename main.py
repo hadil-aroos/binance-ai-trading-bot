@@ -25,7 +25,7 @@ from llm import check_llm, make_client
 from market_data import build_market_report, make_data_exchange
 from news import build_news_report
 from notify import Notifier, find_chat_ids
-from risk import RiskManager
+from risk import RiskManager, return_correlation
 from scanner import scan
 
 LIVE_PHRASE = "I_UNDERSTAND_THE_RISKS"
@@ -61,6 +61,35 @@ def is_network_error(exc):
 
 def log(msg):
     print(f"[{now_iso()}] {msg}", flush=True)
+
+
+class AlreadyRunning(Exception):
+    """Another copy of the bot is using the same state file."""
+
+
+def lock_state(path):
+    """Only one bot per state file: two copies would overwrite each other's trades (and, live, trade twice).
+    Returns an open file that must be kept for as long as the bot runs. It is an operating-system lock, so it
+    disappears with the process: a crash or power cut never leaves a stale lock behind."""
+    f = open(os.path.abspath(path) + ".lock", "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(1 << 20)   # lock a byte far past the text, so the process id below stays readable
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.seek(0)
+        info = f.read().strip()
+        f.close()
+        raise AlreadyRunning(info or "unknown process") from None
+    f.seek(0)
+    f.truncate()
+    f.write(f"process {os.getpid()}, started {now_iso()}")
+    f.flush()
+    return f
 
 
 def load_state(path):
@@ -128,7 +157,8 @@ class Bot:
         self.notify = Notifier(cfg, log)
         if cfg.mode != "paper":
             if not getattr(self.executor, "exchange_stops", False):
-                log("WARNING: spot exits are enforced by the bot only (no stop orders on Binance)")
+                log("WARNING: spot exits are enforced by the bot only (SPOT_EXCHANGE_STOPS=false: no stop orders "
+                    "on Binance)")
             self.reconcile()
         self.notify.send(f"Bot started: {market}, {len(self.positions)} open position(s), "
                          f"council every {cfg.loop_minutes} min")
@@ -208,6 +238,8 @@ class Bot:
             "entry_reason": str(verdict.get("reasoning", ""))[:2000],
             "entry_what_would_change_mind": str(verdict.get("what_would_change_my_mind", ""))[:500],
             "order_id": fill.get("order_id"),
+            # for automatic trade management (BREAKEVEN_R / TRAIL_ATR / MAX_HOLD_HOURS)
+            "initial_stop": a["stop_loss"], "entry_atr_pct": a.get("atr_pct"), "best_price": fill["price"],
         })
         pos = self.positions[-1]
         self.state["daily"]["trades"] += 1
@@ -299,6 +331,7 @@ class Bot:
                  "pnl": round(pnl, 4), "pnl_pct": round(pnl / pos["cost"] * 100, 3)}
         self.state["trades"].append(trade)
         self.state["daily"]["realized_pnl"] += pnl
+        self.state["loss_streak"] = (self.state.get("loss_streak") or 0) + 1 if pnl < 0 else 0
         if pnl < 0 and self.cfg.cooldown_hours > 0:  # no revenge re-entry on the same pair
             until = datetime.now(timezone.utc) + timedelta(hours=self.cfg.cooldown_hours)
             self.state.setdefault("cooldowns", {})[pos["symbol"]] = until.isoformat(timespec="seconds")
@@ -314,6 +347,7 @@ class Bot:
 
     def _check_exits(self):
         changed = self._sync_with_exchange()
+        changed |= self._reprotect_spot()
         for pos in list(self.positions):
             try:
                 price = self.executor.price(pos["symbol"])
@@ -333,15 +367,106 @@ class Bot:
                 self.close_position(pos, price, "take profit hit",
                                     f"price {price} {'<=' if short else '>='} target {pos['take_profit']}")
                 changed = True
-            elif self.cfg.is_futures and pos.get("next_funding") and now_iso() >= pos["next_funding"]:
-                changed |= self.settle_funding(pos, price)
+            elif self._time_stop_due(pos):
+                self.close_position(pos, price, "time stop",
+                                    f"open longer than MAX_HOLD_HOURS={self.cfg.max_hold_hours:g}")
+                changed = True
+            else:
+                if self.cfg.is_futures and pos.get("next_funding") and now_iso() >= pos["next_funding"]:
+                    changed |= self.settle_funding(pos, price)
+                if pos in self.positions:
+                    changed |= self._manage_stop(pos, price)
         if changed:
             save_state(self.cfg.state_file, self.state)
 
+    def _time_stop_due(self, pos):
+        if self.cfg.max_hold_hours <= 0:
+            return False
+        try:
+            opened = datetime.fromisoformat(pos["opened_at"])
+        except (KeyError, ValueError):
+            return False
+        return (datetime.now(timezone.utc) - opened).total_seconds() >= self.cfg.max_hold_hours * 3600
+
+    def _manage_stop(self, pos, price):
+        """BREAKEVEN_R / TRAIL_ATR: tighten the stop in the trade's favour (never loosen it).
+        Positions that were scaled into (ADD) keep their stop unchanged, as the ADD rules require."""
+        cfg = self.cfg
+        if not (cfg.breakeven_r > 0 or cfg.trail_atr > 0) or pos.get("adds"):
+            return False
+        d = -1 if pos.get("side") == "short" else 1
+        entry, stop = pos["entry_price"], pos["stop_loss"]
+        risk = abs(entry - pos.get("initial_stop", stop))
+        best = pos.get("best_price", entry)
+        best = max(best, price) if d == 1 else min(best, price)
+        moved = best != pos.get("best_price")
+        pos["best_price"] = best
+        target = stop
+        if cfg.breakeven_r > 0 and risk > 0 and (best - entry) * d >= cfg.breakeven_r * risk:
+            be = entry * (1 + d * 2 * cfg.trade_fee_rate)   # entry + both fees: a stop-out is ~0, not a loss
+            if (be - target) * d > 0:
+                target = be
+        atr_pct = pos.get("entry_atr_pct")
+        if cfg.trail_atr > 0 and atr_pct:
+            trail = best * (1 - d * cfg.trail_atr * atr_pct / 100)
+            # only move in steps of >= 0.25 ATR, so Binance orders are not replaced on every tick
+            if (trail - target) * d > max(entry * atr_pct / 100 * 0.25, 0):
+                target = trail
+        if (target - stop) * d <= 0 or (price - target) * d <= 0:
+            return moved
+        target = float(f"{target:.8g}")
+        old = stop
+        if getattr(self.executor, "exchange_stops", False):
+            try:
+                self.executor.update_protection(pos, target, pos["take_profit"])
+            except Exception as exc:
+                log(f"{pos['symbol']}: could not move the stop on Binance ({type(exc).__name__}: {exc}); old stop kept")
+                return moved
+            if pos["stop_loss"] != target:
+                return True   # the old order filled meanwhile (spot OCO); the exchange sync records the close
+        pos["stop_loss"] = target
+        why = "trailing" if cfg.trail_atr > 0 and target != entry * (1 + d * 2 * cfg.trade_fee_rate) else "breakeven"
+        log(f"STOP MOVED ({why}) {pos['symbol']}: {old:.6g} -> {target:.6g} (price {price:.6g})")
+        return True
+
+    def _spot_stops(self):
+        """Live spot with OCO stop/target orders on Binance (the executor can tell if an OCO sold a position)."""
+        return (self.cfg.mode != "paper" and getattr(self.executor, "exchange_stops", False)
+                and hasattr(self.executor, "closed_by_exchange"))
+
+    def _reprotect_spot(self):
+        """Spot: a position whose OCO is missing (re-place failed after a stop move) gets one again."""
+        if not self._spot_stops():
+            return False
+        changed = False
+        for pos in self.positions:
+            if pos.get("oco_id"):
+                continue
+            try:
+                for n in self.executor.ensure_protection(pos):
+                    log(f"{pos['symbol']}: {n}")
+                changed = True
+            except Exception as exc:
+                self.notify.send(f"{pos['symbol']}: no stop/target order on Binance ({type(exc).__name__}); "
+                                 "the bot is enforcing them itself", key=f"oco-{pos['symbol']}", every_seconds=1800)
+        return changed
+
     def _sync_with_exchange(self):
-        """Live futures: a position gone from Binance was closed by its stop/target order (or liquidated)."""
+        """Live: a position gone from Binance was closed by its stop/target order (or liquidated)."""
         if self.cfg.mode == "paper" or not getattr(self.executor, "exchange_stops", False) or not self.positions:
             return False
+        if self._spot_stops():  # spot: coins stay in the wallet, so ask each position's OCO whether it sold
+            changed = False
+            for pos in list(self.positions):
+                try:
+                    sold = self.executor.closed_by_exchange(pos)
+                except Exception as exc:
+                    log(f"exchange order check failed for {pos['symbol']}: {type(exc).__name__}: {exc}")
+                    continue
+                if sold:
+                    self.close_position(pos, pos["stop_loss"], "closed on exchange")
+                    changed = True
+            return changed
         try:
             held = {p["symbol"] for p in self.executor.exchange_positions()}
         except Exception as exc:
@@ -371,6 +496,16 @@ class Bot:
         alerts = []
         with self.lock:
             for pos in list(self.positions):
+                if self._spot_stops():  # spot: the OCO may have sold it while the bot was down (dust may remain)
+                    try:
+                        sold = ex.closed_by_exchange(pos)
+                    except Exception:
+                        sold = False
+                    if sold:
+                        live.pop(pos["symbol"], None)
+                        self.close_position(pos, pos["stop_loss"], "closed on exchange while the bot was down")
+                        alerts.append(f"{pos['symbol']}: sold by its stop/target order while the bot was down")
+                        continue
                 lp = live.pop(pos["symbol"], None)
                 if lp is None:
                     price = ex.price(pos["symbol"])
@@ -417,6 +552,10 @@ class Bot:
     def entries_blocked(self):
         """Why no NEW position can open right now (then new pairs are not debated: saves AI calls)."""
         cfg, daily = self.cfg, self.state["daily"]
+        halted = self.state.get("halted")
+        if halted:
+            return (f"drawdown limit hit ({halted.get('drawdown_pct')}% below the peak), new trades paused until "
+                    "you restart with --resume")
         if daily.get("trades", 0) >= cfg.max_trades_per_day:
             return "max trades per day reached"
         start = daily.get("start_equity")
@@ -430,6 +569,54 @@ class Bot:
             except Exception:
                 pass
         return None
+
+    def check_drawdown(self, equity=None):
+        """Track the equity peak; past MAX_DRAWDOWN_PCT below it, pause NEW trades (circuit breaker)."""
+        cfg = self.cfg
+        equity = self.equity() if equity is None else equity
+        with self.lock:
+            peak = max(self.state.get("peak_equity") or equity, equity)
+            self.state["peak_equity"] = round(peak, 6)
+            if cfg.max_drawdown_pct <= 0 or self.state.get("halted") or peak <= 0:
+                return
+            dd = 1 - equity / peak
+            if dd < cfg.max_drawdown_pct:
+                return
+            self.state["halted"] = {"time": now_iso(), "equity": round(equity, 4), "peak": round(peak, 4),
+                                    "drawdown_pct": round(dd * 100, 2)}
+            save_state(cfg.state_file, self.state)
+        msg = (f"DRAWDOWN LIMIT: equity {equity:.2f} is {dd:.1%} below its peak {peak:.2f} "
+               f"(limit {cfg.max_drawdown_pct:.0%}). New trades are paused; open positions keep their stops. "
+               "Review what happened, then restart with: python main.py --resume")
+        log(msg)
+        self.notify.send(msg, wait=True)
+
+    def resume(self):
+        """--resume: lift the drawdown pause and measure the next drawdown from the current equity."""
+        equity = self.equity()
+        with self.lock:
+            was = self.state.pop("halted", None)
+            self.state["peak_equity"] = round(equity, 6)
+            save_state(self.cfg.state_file, self.state)
+        log(f"RESUMED: drawdown pause {'lifted' if was else 'was not active'}; peak reset to {equity:.2f}")
+
+    def market_regime(self):
+        """MARKET_FILTER: the market leader's higher-timeframe trend ('up'/'down'/'mixed'), cached 15 min."""
+        cfg = self.cfg
+        cached = getattr(self, "_regime", None)
+        if cached and time.time() - cached[0] < 900:
+            return cached[1]
+        from market_data import add_indicators, fetch_ohlcv
+        from scanner import market_regime
+        try:
+            sym = cfg.symbol_for(cfg.market_filter_symbol)
+            htf = add_indicators(fetch_ohlcv(self.data_ex, sym, cfg.higher_timeframe, limit=300)).iloc[:-1]
+            regime = market_regime(htf)
+        except Exception as exc:
+            log(f"market filter: could not read {cfg.market_filter_symbol} ({type(exc).__name__}); filter skipped")
+            return None
+        self._regime = (time.time(), regime)
+        return regime
 
     def _worth_debating(self, row):
         """Skip pairs cooling down after a loss, and pairs debated recently unless the setup changed."""
@@ -479,6 +666,13 @@ class Bot:
                 if sum(1 for p in self.positions if p.get("side", "long") == side) >= cfg.max_same_direction}
         if full:
             log(f"Skipping new {' and '.join(sorted(full))} candidates: max {cfg.max_same_direction} per direction open")
+        if cfg.market_filter:  # don't spend AI calls on a direction the market filter would refuse
+            regime = self.market_regime()
+            against = {"down": "long", "up": "short"}.get(regime)
+            if against and against not in full:
+                full = full | {against}
+                log(f"Skipping new {against} candidates: market filter ({cfg.market_filter_symbol} "
+                    f"{cfg.higher_timeframe} trend is {regime})")
         good = [r for r in ranked if r["score"] >= cfg.scan_min_score and r["symbol"] not in held
                 and r.get("direction", "long") not in full and self._worth_debating(r)]
         per_run = cfg.council_candidates if review else cfg.scan_candidates
@@ -489,6 +683,7 @@ class Bot:
     def run_cycle(self, review=True):
         cfg = self.cfg
         self.roll_daily()
+        self.check_drawdown()
         if review:
             with self.lock:
                 self.state["last_cycle"] = now_iso()
@@ -534,6 +729,24 @@ class Bot:
                 return until
         return None
 
+    def correlated_open(self, scfg, side):
+        """MAX_CORRELATED: how many open same-side positions move with this pair (30 days of hourly returns).
+        None when it cannot be measured (the rule then does not block)."""
+        same = [p for p in self.positions if p.get("side", "long") == side and p["symbol"] != scfg.symbol]
+        if not same:
+            return 0
+        try:
+            closes = lambda s: [r[4] for r in self.data_ex.fetch_ohlcv(s, "1h", limit=720)]
+            mine, n = closes(scfg.symbol), 0
+            for p in same:
+                c = return_correlation(mine, closes(p["symbol"]))
+                if c is not None and c > self.cfg.correlation_threshold:
+                    n += 1
+            return n
+        except Exception as exc:
+            log(f"correlation check failed for {scfg.symbol}: {type(exc).__name__}: {exc}")
+            return None
+
     def meet(self, scfg, scan_row=None, ranked=None):
         wake = self.ai_resting()
         if wake:  # every provider just hit its quota: a meeting now would only be a pile of failed calls
@@ -547,6 +760,10 @@ class Bot:
                   direction=(scan_row or {}).get("direction") or (held or {}).get("side"),
                   scan_score=(scan_row or {}).get("score"))
         market = build_market_report(self.data_ex, scfg)
+        if self.cfg.market_filter:
+            market["market_regime"] = self.market_regime()
+        if self.cfg.max_correlated > 0 and not held:
+            market["correlated_open"] = self.correlated_open(scfg, (scan_row or {}).get("direction") or "long")
         news = build_news_report(scfg)
         price = self.executor.price(scfg.symbol)
 
@@ -609,6 +826,8 @@ class Bot:
                 note += f" | add not placed: {exc}"
                 approved = {"action": "HOLD"}
         elif approved["action"] in ("BUY", "SHORT"):
+            ind = (market.get("indicators") or {}).get(scfg.timeframe) or {}
+            approved = {**approved, "atr_pct": ind.get("atr_pct")}
             try:
                 self.open_position(approved, price, verdict, scfg, equity)
                 self.cycle_opens += 1
@@ -623,7 +842,7 @@ class Bot:
                 try:
                     self.executor.update_protection(pos, approved["stop_loss"], approved["take_profit"])
                 except Exception as exc:
-                    note += f" | exchange order update failed, old stop/target kept: {type(exc).__name__}"
+                    note += f" | exchange order update failed, old stop/target kept: {type(exc).__name__}: {exc}"[:400]
                     self.notify.send(f"{scfg.symbol}: could not move stop/target on Binance ({type(exc).__name__})")
             else:
                 pos["stop_loss"] = approved["stop_loss"]
@@ -758,6 +977,8 @@ def main():
                     help="testnet/live: read-only check of keys, balance, positions and open orders")
     ap.add_argument("--test-notify", action="store_true", help="send a Telegram test message")
     ap.add_argument("--telegram-chat-id", action="store_true", help="print chat ids that messaged your Telegram bot")
+    ap.add_argument("--resume", action="store_true",
+                    help="lift a drawdown-limit pause (MAX_DRAWDOWN_PCT) and reset the peak, then run as usual")
     args = ap.parse_args()
 
     cfg = Config()
@@ -797,7 +1018,14 @@ def main():
             print(f"{i:>2}. {r['symbol']:<16} {r.get('direction', 'long'):<5} score {r['score']:+5.1f}  24h {r['change_24h_pct'] or 0:+6.1f}%  "
                   f"RSI {r['rsi']:>3.0f}  ATR {r['atr_pct']:.2f}%  | {', '.join(r['reasons'])}")
         return
+    try:
+        state_lock = lock_state(cfg.state_file)   # noqa: F841 - held until the process ends
+    except AlreadyRunning as exc:
+        raise SystemExit(f"The bot is already running ({exc}). Nothing was started.\n"
+                         "Use the window where it runs, or stop that copy first with Ctrl+C.")
     bot = Bot(cfg)
+    if args.resume:
+        bot.resume()
     try:
         if args.once:
             bot.check_exits()

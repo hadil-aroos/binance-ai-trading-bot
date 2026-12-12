@@ -15,8 +15,11 @@ Commands are shown for the VPS (`.venv/bin/python`); on Windows use `.venv\Scrip
 | Startup check | compares `state.json` with Binance: records positions closed while the bot was down, fixes quantities, re-places missing stop/target orders, and never touches positions the bot did not open |
 | Telegram | messages you on every trade, stop, error and startup problem |
 
-Spot live mode does **not** place exchange stop orders yet (the bot enforces spot exits itself). Use futures,
-or keep spot amounts small.
+Spot works the same way with one **OCO** sell order per position (stop-loss leg + take-profit leg; when one
+fills Binance cancels the other), on by default (`SPOT_EXCHANGE_STOPS=true`). One difference from futures: an
+OCO locks the coins, so moving a stop means cancel-then-place, leaving a moment without an order on Binance.
+If the new order is refused the old one is put back; if that fails too, the bot enforces the stop itself and
+retries the order every 30 s. On Spot Testnet the app shows **one OCO** with two legs instead of two orders.
 
 ---
 

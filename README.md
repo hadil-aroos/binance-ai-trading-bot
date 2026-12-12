@@ -45,6 +45,98 @@ python main.py            # run continuously
 python dashboard.py       # in a second terminal: http://127.0.0.1:8050
 ```
 
+## Backtest
+
+```bash
+python backtest.py                         # last 60 days, 20 most liquid pairs, your .env settings
+python backtest.py --days 120 --pairs 30
+python backtest.py --market futures --rr 2.5 --stop-atr 2
+python backtest.py --symbols BTC/USDT,ETH/USDT,SOL/USDT
+python backtest.py --market-filter          # with the BTC market-direction filter
+python backtest.py --days 180 --sweep       # many settings, judged walk-forward on unseen data
+python backtest.py --days 180 --compare     # every idea below alone vs the baseline, whole period + each half
+python backtest.py --min-score 4 --market-filter --timeframe 4h   # combine settings
+python backtest.py --timeframe 4h           # 4h candles (daily as the higher timeframe)
+python backtest.py --breakeven-r 1 --trail-atr 2 --max-hold-hours 48 --partial-r 1
+python backtest.py --maker-entry --bnb-discount 0.25 --range-mode --loss-streak 3 --max-correlated 1
+python backtest.py --avg-adds 3 --avg-step-atr 1   # averaging down + exit at break-even (backtest only)
+```
+
+`--compare` runs each idea alone on the same candles: breakeven stop, partial profit, trailing stop, time stop,
+losing-streak brake, correlation limit, maker entries + BNB discount, range mode, averaging down, and the best
+sweep settings. Each is also run on the first and second half separately: an idea worth trusting helps in both.
+The `worst` column is the single worst trade; averaging down typically shows a high win rate and a much
+larger worst trade. The drawdown pause is off in `--compare` so every idea trades the whole period. `--maker-entry` assumes every limit entry fills (optimistic).
+
+`--sweep` tries every combination of stop size, target, minimum scanner score and market filter. The best
+combination on the whole period is shown but is in-sample (picked after seeing the results). The part that
+counts is the walk-forward: the period is cut into segments, settings are picked on the earlier segments
+only and then scored on the next, unseen one, and compared with your current settings on the same segments.
+
+Replays real Binance candles (public data, no keys, cached in `backtest_data/`) through the bot's own
+scanner and the real `RiskManager`, with fees and slippage. The AI agents are **not** replayed: each
+decision is the scanner's top pick with a mechanical stop (`--stop-atr` x ATR) and target (`--rr` R after
+fees). So it tests whether the scanner's picks plus the risk rules make money, not what the Judge would
+do. Prints return, max drawdown, win rate, profit factor, fees, exits, best/worst pairs and which risk
+rules refused trades, compared with buy-and-hold BTC; saves trades, equity curve and summary to
+`backtest_results/`. Pairs are today's liquid ones (survivorship bias); past results do not predict
+future ones.
+
+### Entry rules vs random entries
+
+```bash
+python backtest.py --days 180 --entries                      # every entry rule against random entries
+python backtest.py --days 180 --entries --until 2026-06-15   # the same on an earlier period
+python backtest.py --entry breakout --trail-atr 3 --rr 10    # one rule, full report
+```
+
+`--entries` compares the scanner with three textbook rules (20-day breakout, 30-day relative strength, RSI(2)
+dip in an uptrend) with two exits; in futures the mirror-image shorts are traded too (funding is not modelled). Each is measured against 200 runs of random entries that use
+the same exit, fees and risk rules and trade about as often. An entry rule has an edge only if it beats random
+entries in **several separate periods** (`--until`), not in one. These rules exist only in the backtest; the
+live bot still uses its scanner.
+
+## Performance report
+
+```bash
+python report.py                 # everything in state.json + decisions.jsonl
+python report.py --mode live --days 30
+```
+
+Read-only. Closed trades by pair, side, exit reason, Judge confidence and debate winner (if higher
+confidence does not win more often, the confidence means nothing). Then **does the council add value?**:
+every meeting on a new scanner candidate is replayed with the backtest's mechanical stop/target on the
+candles that really followed, and the candidates the Judge took are compared with the ones it skipped,
+in R (multiples of the amount risked). Needs 10+ of each for a verdict. `--no-fetch` skips the downloads.
+
+## Safety switches
+
+- One copy at a time: `main.py` refuses to start while another copy uses the same `STATE_FILE` (two would
+  overwrite each other's trades). Read-only commands, the dashboard, reports and backtests are not affected.
+  Stop the running copy before using `--resume` or `--once`.
+- `MAX_DRAWDOWN_PCT` (default 0.15): equity that far below its peak pauses new trades and sends an alert;
+  open positions keep their stops and are still managed. Restart with `python main.py --resume`.
+- `MARKET_FILTER` (default off): no new longs while BTC is in a daily downtrend, no shorts in an uptrend.
+- `LOSS_STREAK_N` / `LOSS_STREAK_SIZE_MULT` (default off): after N losses in a row, new positions are smaller
+  until the next win.
+- `MAX_CORRELATED` / `CORRELATION_THRESHOLD` (default off): refuse a new position when N open same-side
+  positions already move with it (30 days of hourly returns).
+
+## Trade management (all off by default; test with `backtest.py --compare` first)
+
+Checked by the exit watcher every CHECK_SECONDS. Stops only ever move in the trade's favour; live, the Binance
+stop order is moved too. Positions that were scaled into (ADD) keep their stop unchanged.
+- `BREAKEVEN_R`: once the trade is +N R, move the stop to entry + fees.
+- `TRAIL_ATR`: trail the stop N x (entry-time ATR) behind the best price (moves in steps of 0.25 ATR).
+- `MAX_HOLD_HOURS`: close positions older than this ("time stop").
+
+## Council size
+
+`COUNCIL=full` (default): Technical + News analysts, Bull + Bear, Judge, and the Judge's second look (up to 6 AI
+calls per meeting). `COUNCIL=lean`: one Market Analyst call writes the technical, news, bull and bear reports,
+then the Judge decides (2 calls, no second look). All risk rules apply the same way. Use `python report.py`
+after a few weeks of each to see whether the bigger council's picks actually do better.
+
 ## Run it 24/7
 
 The bot only runs while its computer is awake. To keep it running with the laptop closed, put it on a
@@ -54,8 +146,9 @@ systemd services that start on boot and restart on crashes, dashboard over an SS
 ## Going live
 
 Before real money, follow [deploy/LIVE_CHECKLIST.md](deploy/LIVE_CHECKLIST.md): Telegram alerts, 1-2 weeks on
-Binance Demo Trading, then a small live amount at low leverage. Live futures positions get real stop and
-target orders on Binance, a fail-safe close if those cannot be placed, and a startup check against the exchange.
+Binance Demo Trading, then a small live amount at low leverage. Live positions get real stop and target
+orders on Binance (futures: two reduce-only trigger orders; spot: one OCO sell order), a fail-safe close if
+those cannot be placed, and a startup check against the exchange.
 
 ## Modes
 
@@ -123,8 +216,8 @@ All are configurable in `.env`.
   tier has small daily quotas that Google changes often; if a call is refused, that agent reports
   an error and a failed Judge means HOLD, so quota problems never cause a trade. Setting
   `ANALYST_MODEL` and `JUDGE_MODEL` to different models spreads calls over two quotas.
-- Stop loss / take profit are enforced by the bot, not by orders on the exchange, so they only
-  work while the bot is running. Keep it on a VPS, not a laptop that sleeps.
+- In paper mode stop loss / take profit are enforced by the bot only. In testnet/live they are also real
+  orders on Binance, so they still fire if the bot is down; keep it on a VPS anyway so it can manage trades.
 - Spot only, so the bot can't profit from falls; a bearish verdict means stay out or exit.
 - LLM agents are not a proven edge. Most trading bots lose money once fees are included.
   This is not financial advice.

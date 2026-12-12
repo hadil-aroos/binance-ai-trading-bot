@@ -4,7 +4,13 @@
 """
 import json
 import os
+import sys
+import time
 import types
+
+import dotenv
+
+dotenv.load_dotenv = lambda *a, **k: False  # tests use the default settings: never your .env or its API keys
 
 os.environ["MARKET_TYPE"] = "spot"  # tests pick the market explicitly; never inherit it from .env
 # older tests check one thing at a time; the newer limits get their own tests below
@@ -763,6 +769,307 @@ def test_live_bot_startup_reconcile():
     assert a["action"] == "HOLD" and "did not open" in note
 
 
+class FakeBinanceSpot:
+    """Just enough of ccxt.binance (spot) to exercise BinanceExecutor's OCO stop/target orders offline."""
+
+    def __init__(self, order_types=("LIMIT", "LIMIT_MAKER", "MARKET", "STOP_LOSS", "STOP_LOSS_LIMIT")):
+        lim = {"amount": {"min": 0.01, "max": 1e6}, "market": {"min": 0.01, "max": 1e5}, "cost": {"min": 5.0}}
+        self.markets = {s: {"symbol": s, "id": s.replace("/", ""), "base": s.split("/")[0], "quote": "USDT",
+                            "limits": lim, "precision": {"amount": 0.01, "price": 0.001},
+                            "info": {"orderTypes": list(order_types)}}
+                        for s in ("ZEC/USDT", "SOL/USDT")}
+        self.prices = {s: 100.0 for s in self.markets}
+        self.free, self.locked = {"USDT": 1000.0}, {}
+        self.orders, self.lists, self.calls = {}, {}, []
+        self.fail_oco, self._id = 0, 0  # fail_oco: number of next OCO placements to refuse (-1 = all)
+
+    def load_markets(self):
+        return self.markets
+
+    def market(self, s):
+        return self.markets[s]
+
+    def amount_to_precision(self, s, q):
+        return f"{_math.floor(q / 0.01 + 1e-9) * 0.01:.2f}"
+
+    def price_to_precision(self, s, p):
+        return f"{round(p / 0.001) * 0.001:.3f}"
+
+    def cost_to_precision(self, s, c):
+        return f"{c:.2f}"
+
+    def _oid(self):
+        self._id += 1
+        return str(self._id)
+
+    def _sym(self, market_id):
+        return next(s for s, m in self.markets.items() if m["id"] == market_id)
+
+    def fetch_ticker(self, s):
+        return {"last": self.prices[s]}
+
+    def fetch_balance(self):
+        assets = set(self.free) | set(self.locked)
+        return {"free": dict(self.free),
+                "total": {a: self.free.get(a, 0) + self.locked.get(a, 0) for a in assets}}
+
+    def create_market_buy_order_with_cost(self, symbol, cost):
+        px, base = self.prices[symbol], self.markets[symbol]["base"]
+        self.free["USDT"] -= cost
+        self.free[base] = self.free.get(base, 0) + cost / px * (1 - 0.001)  # fee taken in the coin
+        self.calls.append(("buy", symbol, cost))
+        return {"id": self._oid(), "average": px, "filled": cost / px, "cost": cost, "status": "closed"}
+
+    def create_market_sell_order(self, symbol, amount):
+        px, base = self.prices[symbol], self.markets[symbol]["base"]
+        if amount <= 0 or amount > self.free.get(base, 0) + 1e-12:
+            raise _ccxt.InsufficientFunds("Account has insufficient balance for requested action.")
+        self.free[base] -= amount
+        self.free["USDT"] += amount * px
+        self.calls.append(("sell", symbol, amount))
+        return {"id": self._oid(), "average": px, "filled": amount, "cost": amount * px, "status": "closed"}
+
+    def privatePostOrderListOco(self, params):
+        if self.fail_oco:
+            self.fail_oco -= 1 if self.fail_oco > 0 else 0
+            raise _ccxt.InvalidOrder("Order would trigger immediately.")
+        sym = self._sym(params["symbol"])
+        base, qty = self.markets[sym]["base"], float(params["quantity"])
+        if qty > self.free.get(base, 0) + 1e-12:
+            raise _ccxt.InsufficientFunds("Account has insufficient balance for requested action.")
+        self.free[base] -= qty
+        self.locked[base] = self.locked.get(base, 0) + qty
+        lid = self._oid()
+        sl = {"id": self._oid(), "symbol": sym, "status": "open", "amount": qty, "info": {"type": params["belowType"]}}
+        tp = {"id": self._oid(), "symbol": sym, "status": "open", "amount": qty, "info": {"type": params["aboveType"]}}
+        self.orders[sl["id"]], self.orders[tp["id"]] = sl, tp
+        self.lists[lid] = {"status": "EXECUTING", "symbol": sym, "qty": qty, "legs": (sl["id"], tp["id"]),
+                           "params": dict(params)}
+        self.calls.append(("oco", sym, dict(params)))
+        return {"orderListId": int(lid), "listOrderStatus": "EXECUTING",
+                "orderReports": [{"orderId": int(sl["id"]), "type": params["belowType"]},
+                                 {"orderId": int(tp["id"]), "type": params["aboveType"]}]}
+
+    def privateGetOrderList(self, params):
+        lst = self.lists.get(str(params["orderListId"]))
+        if not lst:
+            raise _ccxt.OrderNotFound("Order list does not exist.")
+        return {"orderListId": int(params["orderListId"]), "listOrderStatus": lst["status"]}
+
+    def privateDeleteOrderList(self, params):
+        lid = str(params["orderListId"])
+        lst = self.lists.get(lid)
+        if not lst or lst["status"] != "EXECUTING":
+            raise _ccxt.OrderNotFound("Unknown order sent.")
+        lst["status"] = "ALL_DONE"
+        for oid in lst["legs"]:
+            self.orders[oid]["status"] = "canceled"
+        base = self.markets[lst["symbol"]]["base"]
+        self.locked[base] -= lst["qty"]
+        self.free[base] = self.free.get(base, 0) + lst["qty"]
+        self.calls.append(("cancel_oco", lid))
+        return {"orderListId": int(lid), "listOrderStatus": "ALL_DONE"}
+
+    def fetch_order(self, oid, symbol, params=None):
+        if str(oid) not in self.orders:
+            raise _ccxt.OrderNotFound(oid)
+        return self.orders[str(oid)]
+
+    def fetch_open_orders(self, symbol=None):
+        return [o for o in self.orders.values() if o["status"] == "open"]
+
+    def fire(self, list_id, leg, price):
+        """Binance fills one leg of an OCO ('sl' or 'tp'): the coins are sold, the other leg expires."""
+        lst = self.lists[str(list_id)]
+        hit, other = lst["legs"] if leg == "sl" else lst["legs"][::-1]
+        self.orders[hit].update(status="closed", filled=lst["qty"], average=price, cost=lst["qty"] * price)
+        self.orders[other]["status"] = "expired"
+        lst["status"] = "ALL_DONE"
+        base = self.markets[lst["symbol"]]["base"]
+        self.locked[base] -= lst["qty"]
+        self.free["USDT"] += lst["qty"] * price
+
+    def kinds(self, kind):
+        return [c for c in self.calls if c[0] == kind]
+
+    def open_lists(self):
+        return [k for k, v in self.lists.items() if v["status"] == "EXECUTING"]
+
+
+def spot_live_cfg(**kw):
+    import dataclasses
+    cfg = dataclasses.replace(Config(), market_type="spot", mode="testnet", fee_rate=0.001, spot_exchange_stops=True,
+                              spot_stop_limit_slippage=0.005, binance_api_key="k", binance_api_secret="s")
+    for k, v in kw.items():
+        setattr(cfg, k, v)
+    return cfg
+
+
+def test_live_spot_executor_oco_orders():
+    from executor import BinanceExecutor
+    fake = FakeBinanceSpot()
+    ex = BinanceExecutor(spot_live_cfg(), exchange=fake)
+    assert ex.exchange_stops
+    assert not BinanceExecutor(spot_live_cfg(spot_exchange_stops=False), exchange=fake).exchange_stops
+    sym = "ZEC/USDT"
+
+    f = ex.open(sym, "long", 100.0, 100.0)                 # ~0.999 ZEC after the fee
+    pos = {"symbol": sym, "side": "long", "entry_price": 100.0, "stop_loss": 98.0, "take_profit": 105.0, **f}
+    ex.protect(pos)
+    p = fake.kinds("oco")[-1][2]
+    assert p["side"] == "SELL" and p["symbol"] == "ZECUSDT" and p["quantity"] == "0.99"
+    assert p["belowType"] == "STOP_LOSS" and p["belowStopPrice"] == "98.000"   # market stop: always exits
+    assert p["aboveType"] == "LIMIT_MAKER" and p["abovePrice"] == "105.000"
+    assert pos["oco_id"] and pos["sl_order_id"] and pos["tp_order_id"] and fake.locked["ZEC"] == 0.99
+    assert fake.orders[pos["sl_order_id"]]["info"]["type"] == "STOP_LOSS"
+
+    # trail the stop: old OCO cancelled, new one with the new stop and the same target
+    old = pos["oco_id"]
+    ex.update_protection(pos, stop_loss=99.0)
+    assert fake.lists[old]["status"] == "ALL_DONE" and fake.open_lists() == [pos["oco_id"]]
+    assert fake.kinds("oco")[-1][2]["belowStopPrice"] == "99.000" and pos["stop_loss"] == 99.0
+
+    # Binance refuses the new stop -> the old stop/target is put back and the error is raised
+    fake.fail_oco = 1
+    try:
+        ex.update_protection(pos, stop_loss=99.5)
+        raise AssertionError("refused stop accepted")
+    except _ccxt.InvalidOrder:
+        pass
+    assert pos["stop_loss"] == 99.0 and fake.open_lists() == [pos["oco_id"]]
+    assert fake.kinds("oco")[-1][2]["belowStopPrice"] == "99.000"
+
+    # ...and if even that fails, the position is left without ids so the bot re-protects it later
+    fake.fail_oco = 2
+    try:
+        ex.update_protection(pos, stop_loss=99.5)
+        raise AssertionError("refused stop accepted")
+    except RuntimeError as exc:
+        assert "could not be restored" in str(exc)
+    assert pos["oco_id"] is None and fake.open_lists() == [] and pos["stop_loss"] == 99.0
+    assert ex.ensure_protection(pos) and fake.open_lists() == [pos["oco_id"]]
+
+    # normal close: OCO cancelled first (it locks the coins), then a market sell
+    fake.prices[sym] = 101.0
+    c = ex.close(pos, 101.0)
+    assert fake.open_lists() == [] and fake.kinds("sell")[-1][2] == 0.99 and abs(c["price"] - 101.0) < 1e-9
+    assert not c.get("already_closed")
+
+    # the OCO's stop already sold it -> no sell order, fill price taken from the stop leg
+    f = ex.open(sym, "long", 100.0, 100.0)
+    pos = {"symbol": sym, "side": "long", "entry_price": 100.0, "stop_loss": 98.0, "take_profit": 105.0, **f}
+    ex.protect(pos)
+    fake.fire(pos["oco_id"], "sl", 97.9)
+    assert ex.closed_by_exchange(pos)
+    n_sells = len(fake.kinds("sell"))
+    c = ex.close(pos, 97.0)
+    assert c["already_closed"] == "stop loss" and c["price"] == 97.9 and len(fake.kinds("sell")) == n_sells
+    assert ex.ensure_protection(pos) == []                  # sold: nothing re-placed
+    assert "ZEC/USDT" not in [p["symbol"] for p in ex.exchange_positions()]  # leftover dust is not a position
+
+    # a pair without market stop orders gets a stop-limit a little below the stop
+    fake2 = FakeBinanceSpot(order_types=("LIMIT", "LIMIT_MAKER", "MARKET", "STOP_LOSS_LIMIT"))
+    ex2 = BinanceExecutor(spot_live_cfg(), exchange=fake2)
+    f = ex2.open(sym, "long", 100.0, 100.0)
+    pos = {"symbol": sym, "side": "long", "entry_price": 100.0, "stop_loss": 98.0, "take_profit": 105.0, **f}
+    ex2.protect(pos)
+    p = fake2.kinds("oco")[-1][2]
+    assert p["belowType"] == "STOP_LOSS_LIMIT" and p["belowStopPrice"] == "98.000"
+    assert p["belowPrice"] == "97.510" and p["belowTimeInForce"] == "GTC"
+
+
+def _live_spot_bot(fake, tmp, state=None):
+    import main as bot_main
+    from executor import BinanceExecutor
+    cfg = spot_live_cfg(llm_provider="gemini", gemini_api_key="unused", scan_all=False, symbol="ZEC/USDT",
+                        state_file=os.path.join(tmp, "state.json"), decisions_file=os.path.join(tmp, "d.jsonl"))
+    if state is not None:
+        with open(cfg.state_file, "w") as f:
+            json.dump(state, f)
+    bot_main.make_executor = lambda c, st, dx: BinanceExecutor(c, exchange=fake)
+    bot_main.build_market_report = lambda ex, c: {"symbol": c.symbol, "price": 100, "change_24h_pct": 0}
+    bot_main.build_news_report = lambda c: {"headlines": []}
+    return bot_main.Bot(cfg), bot_main
+
+
+def test_live_spot_bot_oco_sync_and_failsafe():
+    import tempfile
+    fake = FakeBinanceSpot()
+    bot, _ = _live_spot_bot(fake, tempfile.mkdtemp())
+    sym = "ZEC/USDT"
+    bot.client = FakeClient()
+
+    bot.run_cycle()                                        # Judge BUYs (SL 98, TP 105) -> market buy + OCO
+    pos = bot.position_for(sym)
+    assert pos and pos["oco_id"] and fake.open_lists() == [pos["oco_id"]]
+
+    fake.fire(pos["oco_id"], "tp", 105.0)                  # Binance's target fills while the bot is busy
+    fake.prices[sym] = 104.0                               # (bot's own price check would not trigger)
+    bot.check_exits()
+    assert bot.positions == []
+    tr = bot.state["trades"][-1]
+    assert tr["exit_reason"] == "take profit hit" and tr["exit_price"] == 105.0 and tr["pnl"] > 0, tr
+
+    # the bot's own check still works as a backup: price under the stop -> OCO cancelled, market sell
+    fake.prices[sym] = 100.0
+    bot.state.setdefault("debated", {}).clear()
+    bot.run_cycle()
+    pos = bot.position_for(sym)
+    assert pos and pos["oco_id"]
+    fake.prices[sym] = 97.5
+    bot.check_exits()
+    assert bot.positions == [] and fake.open_lists() == []
+    assert bot.state["trades"][-1]["exit_reason"] == "stop loss hit" and fake.kinds("sell")
+
+    # the OCO cannot be placed -> the position is sold at once, never left unprotected
+    fake.prices[sym] = 100.0
+    fake.fail_oco = -1
+    bot.state["daily"]["realized_pnl"] = 0.0
+    bot.state.get("cooldowns", {}).clear(); bot.state.setdefault("debated", {}).clear()
+    n_sells = len(fake.kinds("sell"))
+    bot.run_cycle()
+    assert bot.positions == [] and bot.state["trades"][-1]["exit_reason"] == "emergency close"
+    assert len(fake.kinds("sell")) == n_sells + 1          # coins sold straight away
+    fake.fail_oco = 0
+
+
+def test_live_spot_bot_startup_reconcile():
+    import tempfile
+    fake = FakeBinanceSpot()
+    # ZEC: bought and protected, then the OCO stop sold it while the bot was down (dust left)
+    fake.free["ZEC"] = 0.5
+    fake.free["USDT"] -= 50
+    res = fake.privatePostOrderListOco({"symbol": "ZECUSDT", "side": "SELL", "quantity": "0.50",
+                                        "aboveType": "LIMIT_MAKER", "abovePrice": "105.000",
+                                        "belowType": "STOP_LOSS", "belowStopPrice": "98.000"})
+    zec_ids = {"oco_id": str(res["orderListId"]), "sl_order_id": str(res["orderReports"][0]["orderId"]),
+               "tp_order_id": str(res["orderReports"][1]["orderId"])}
+    fake.fire(zec_ids["oco_id"], "sl", 97.95)
+    fake.free["ZEC"] = 0.0004
+    # SOL: still held, but its OCO is gone (cancelled by hand) -> re-placed
+    fake.free["SOL"] = 0.5
+    base = {"side": "long", "entry_price": 100.0, "stop_loss": 98.0, "take_profit": 105.0, "cost": 50.0, "qty": 0.5,
+            "market_type": "spot"}
+    state = {"positions": [{**base, "symbol": "ZEC/USDT", **zec_ids},
+                           {**base, "symbol": "SOL/USDT", "oco_id": "777", "sl_order_id": "778", "tp_order_id": "779"}],
+             "trades": [], "recent_decisions": [], "paper_balance": 0,
+             "daily": {"date": "2026-01-01", "realized_pnl": 0.0, "trades": 0, "start_equity": 1000}}
+    bot, _ = _live_spot_bot(fake, tempfile.mkdtemp(), state)
+
+    assert [p["symbol"] for p in bot.positions] == ["SOL/USDT"]
+    zec = bot.state["trades"][-1]
+    assert zec["symbol"] == "ZEC/USDT" and zec["exit_reason"] == "stop loss hit" and zec["exit_price"] == 97.95
+    sol = bot.positions[0]
+    assert sol["oco_id"] != "777" and fake.open_lists() == [sol["oco_id"]]
+    assert bot.state["unmanaged_symbols"] == []            # ZEC dust is not flagged as someone else's position
+
+    # a position that lost its OCO (e.g. a failed re-place) gets one again at the next exit check
+    fake.privateDeleteOrderList({"symbol": "SOLUSDT", "orderListId": sol["oco_id"]})
+    sol["oco_id"] = sol["sl_order_id"] = sol["tp_order_id"] = None
+    bot.check_exits()
+    assert sol["oco_id"] and fake.open_lists() == [sol["oco_id"]]
+
+
 def test_notifier_never_leaks_token():
     import notify
     cfg = futures_cfg(telegram_bot_token="123:SECRET", telegram_chat_id="42")
@@ -1324,8 +1631,13 @@ def test_providers_rest_after_failure_then_meeting_is_skipped():
     assert groq.calls == 1 and not other.available()
 
     # a bot whose AI is all resting skips the meeting: no data fetched, nothing recorded
+    import tempfile
     import main as bot_main
-    bot = bot_main.Bot(Config())
+    tmp = tempfile.mkdtemp()
+    cfg = Config()  # offline: no real AI key or state files needed (the client is replaced below)
+    cfg.mode, cfg.llm_provider, cfg.gemini_api_key = "paper", "gemini", "unused-test-key"
+    cfg.state_file, cfg.decisions_file = os.path.join(tmp, "state.json"), os.path.join(tmp, "d.jsonl")
+    bot = bot_main.Bot(cfg)
     bot.executor.ex = None
     bot.client = other
     fetched = []
@@ -1383,6 +1695,490 @@ def test_analyst_reports_are_reused_while_still_valid():
     memo.clear()
     run_council(Broken(), cfg, market(100, "12:00"), {}, {}, memo=memo)
     assert memo == {}                                          # failed reports are never reused
+
+
+def _synthetic_candles(days=110, drift=0.0004, seed=7):
+    """Hourly candles with a steady trend plus swings (so stops AND targets get hit), and daily candles."""
+    rng = np.random.default_rng(seed)
+    n = days * 24
+    t = np.arange(n)
+    close = 100 * np.exp(drift * t) * (1 + 0.025 * np.sin(t / 18)) * (1 + rng.normal(0, 0.002, n))
+    open_ = np.concatenate([[close[0]], close[:-1]])
+    high = np.maximum(open_, close) * (1 + np.abs(rng.normal(0, 0.003, n)))
+    low = np.minimum(open_, close) * (1 - np.abs(rng.normal(0, 0.003, n)))
+    idx = pd.date_range("2026-01-01", periods=n, freq="1h", tz="UTC")
+    ltf = pd.DataFrame({"open": open_, "high": high, "low": low, "close": close,
+                        "volume": rng.uniform(900, 1100, n)}, index=idx)
+    htf = ltf.resample("1D").agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+    return ltf, htf
+
+
+def test_backtest_exit_rules():
+    from backtest import exit_fill
+    # long, stop 98, target 105
+    assert exit_fill("long", 100, 101, 99, 98, 105) == (None, None)
+    assert exit_fill("long", 100, 106, 99, 98, 105) == (105, "take profit hit")
+    assert exit_fill("long", 100, 106, 97, 98, 105) == (98, "stop loss hit")       # both hit: stop first
+    assert exit_fill("long", 96, 97, 95, 98, 105) == (96, "stop loss hit")         # gap through the stop
+    px, why = exit_fill("long", 100, 100, 97, 98, 105, slippage=0.001)
+    assert why == "stop loss hit" and abs(px - 98 * 0.999) < 1e-9
+    # short, stop 102, target 95
+    assert exit_fill("short", 100, 101, 94, 102, 95) == (95, "take profit hit")
+    assert exit_fill("short", 100, 103, 94, 102, 95) == (102, "stop loss hit")
+    assert exit_fill("short", 104, 105, 103, 102, 95) == (104, "stop loss hit")
+
+
+def test_backtest_replay_spot_and_futures():
+    import dataclasses
+    from backtest import Options, run_backtest
+    up_l, up_h = _synthetic_candles(drift=0.0004)
+    dn_l, dn_h = _synthetic_candles(drift=-0.0004, seed=11)
+    start = up_l.index[80 * 24]   # 80 days of warm-up for the daily EMAs
+
+    cfg = dataclasses.replace(Config(), market_type="spot", mode="paper", loop_minutes=60, council_candidates=1,
+                              scan_min_score=2.0, paper_start_balance=1000, fee_rate=0.001, cooldown_hours=6,
+                              max_trades_per_day=4, daily_loss_limit_pct=0.03)
+    s, trades, curve = run_backtest(cfg, {"UP/USDT": (up_l, up_h), "DOWN/USDT": (dn_l, dn_h)},
+                                    Options(slippage=0.0005), start=start, log=lambda *a: None)
+    assert trades, s
+    assert all(t["side"] == "long" for t in trades)                      # spot is long-only
+    assert {t["symbol"] for t in trades} == {"UP/USDT"}, {t["symbol"] for t in trades}  # downtrend never bought
+    # the books balance: end equity = start + every trade's P&L, and fees were charged
+    assert abs(s["end_equity"] - (1000 + sum(t["pnl"] for t in trades))) < 1e-3
+    assert s["fees_paid"] > 0 and s["trades"] == len(trades) and len(curve) == len(up_l) - 80 * 24
+    for t in trades:
+        if t["exit_reason"] == "take profit hit":
+            assert t["pnl"] > 0 and t["exit"] == t["take_profit"]
+        elif t["exit_reason"] == "stop loss hit":
+            assert t["pnl"] < 0
+        assert t["opened_at"] < t["closed_at"]
+        assert abs(t["entry"] - t["stop_loss"]) / t["entry"] <= cfg.max_stop_loss_pct + 1e-9
+    days = {}
+    for t in trades:
+        days[t["opened_at"][:10]] = days.get(t["opened_at"][:10], 0) + 1
+    assert max(days.values()) <= cfg.max_trades_per_day                   # the real RiskManager limits applied
+    assert s["max_drawdown_pct"] <= 0
+
+    # futures with shorts: the downtrending pair is shorted
+    fcfg = futures_cfg(loop_minutes=60, council_candidates=2, scan_min_score=2.0, paper_start_balance=1000,
+                       leverage=5, max_leverage=10, min_leverage=1, risk_based_sizing=True, risk_per_trade_pct=0.01,
+                       max_risk_per_trade_pct=0.015, max_total_risk_pct=0.06, max_trades_per_day=4)
+    s, trades, _ = run_backtest(fcfg, {"UP/USDT:USDT": (up_l, up_h), "DOWN/USDT:USDT": (dn_l, dn_h)},
+                                Options(), start=start, log=lambda *a: None)
+    sides = {(t["symbol"], t["side"]) for t in trades}
+    assert ("DOWN/USDT:USDT", "short") in sides and ("UP/USDT:USDT", "long") in sides, sides
+    assert abs(s["end_equity"] - (1000 + sum(t["pnl"] for t in trades))) < 1e-3
+    assert all(1 <= t["leverage"] <= 10 for t in trades)
+
+
+def test_market_filter_rule_and_regime():
+    import dataclasses
+    from scanner import market_regime
+    up_l, up_h = _synthetic_candles(drift=0.0004)
+    dn_l, dn_h = _synthetic_candles(drift=-0.0004, seed=11)
+    assert market_regime(add_indicators(up_h)) == "up" and market_regime(add_indicators(dn_h)) == "down"
+    assert market_regime(add_indicators(up_h).iloc[:30]) is None          # too short to judge
+
+    buy = {"action": "BUY", "confidence": 0.8, "position_size_pct": 0.05, "stop_loss": 98, "take_profit": 105}
+    off = RiskManager(dataclasses.replace(Config(), market_type="spot", market_filter=False))
+    on = RiskManager(dataclasses.replace(Config(), market_type="spot", market_filter=True))
+    a, note = off.check(buy, 100.0, fresh_state(), 1000, market={"market_regime": "down"})
+    assert a["action"] == "BUY", note                                     # filter off: unchanged behaviour
+    a, note = on.check(buy, 100.0, fresh_state(), 1000, market={"market_regime": "down"})
+    assert a["action"] == "HOLD" and "market filter" in note and "downtrend" in note
+    for regime in ("up", "mixed", None):
+        a, note = on.check(buy, 100.0, fresh_state(), 1000, market={"market_regime": regime})
+        assert a["action"] == "BUY", (regime, note)
+    fon = RiskManager(futures_cfg(market_filter=True))
+    short = {"action": "SHORT", "confidence": 0.8, "position_size_pct": 0.05, "stop_loss": 101.5, "take_profit": 96}
+    a, note = fon.check(short, 100.0, fresh_state(), 1000, market={"market_regime": "up"})
+    assert a["action"] == "HOLD" and "no new shorts" in note
+    a, note = fon.check(short, 100.0, fresh_state(), 1000, market={"market_regime": "down"})
+    assert a["action"] == "SHORT", note
+
+
+def test_drawdown_limit_and_resume():
+    import tempfile
+    import executor
+    import main as bot_main
+    bot_main.make_executor = executor.make_executor   # earlier tests swap in fake exchanges
+    tmp = tempfile.mkdtemp()
+    cfg = Config()
+    cfg.mode, cfg.market_type, cfg.llm_provider, cfg.gemini_api_key = "paper", "spot", "gemini", "unused"
+    cfg.state_file, cfg.decisions_file = os.path.join(tmp, "state.json"), os.path.join(tmp, "d.jsonl")
+    cfg.max_drawdown_pct = 0.10
+    bot = bot_main.Bot(cfg)
+    bot.executor.ex = None
+    bot.executor.price = lambda symbol=None: 100.0
+
+    bot.check_drawdown()                                   # first look: peak = 1000, nothing happens
+    assert bot.state["peak_equity"] == 1000 and not bot.state.get("halted")
+    bot.state["paper_balance"] = 920.0
+    bot.check_drawdown()                                   # -8%: under the 10% limit
+    assert not bot.state.get("halted") and bot.state["peak_equity"] == 1000
+    bot.state["paper_balance"] = 890.0
+    bot.check_drawdown()                                   # -11%: paused
+    h = bot.state["halted"]
+    assert h["drawdown_pct"] == 11.0 and h["peak"] == 1000
+    assert "drawdown limit" in bot.entries_blocked()
+    buy = {"action": "BUY", "confidence": 0.8, "position_size_pct": 0.05, "stop_loss": 98, "take_profit": 105}
+    bot.state["daily"]["start_equity"] = 890.0
+    a, note = bot.risk.check(buy, 100.0, bot.state, 890.0, symbol="BTC/USDT")
+    assert a["action"] == "HOLD" and "--resume" in note
+    with open(cfg.state_file) as f:
+        assert json.load(f)["halted"]["drawdown_pct"] == 11.0    # survives a restart
+
+    bot.resume()
+    assert not bot.state.get("halted") and bot.state["peak_equity"] == 890.0
+    a, note = bot.risk.check(buy, 100.0, bot.state, 890.0, symbol="BTC/USDT")
+    assert a["action"] == "BUY", note
+
+    cfg.max_drawdown_pct = 0                               # 0 = off
+    bot.state["paper_balance"] = 100.0
+    bot.check_drawdown()
+    assert not bot.state.get("halted")
+
+
+def test_backtest_market_filter_drawdown_and_walk_forward():
+    import dataclasses
+    from backtest import Options, prepare, run_backtest, simulate, walk_forward
+    up_l, up_h = _synthetic_candles(drift=0.0004)
+    dn_l, dn_h = _synthetic_candles(drift=-0.0004, seed=11)
+    start = up_l.index[80 * 24]
+    base = dataclasses.replace(Config(), market_type="spot", mode="paper", loop_minutes=60, council_candidates=1,
+                               scan_min_score=2.0, paper_start_balance=1000, fee_rate=0.001, max_drawdown_pct=0,
+                               market_filter_symbol="BTC/USDT", max_trades_per_day=4)
+    data = {"UP/USDT": (up_l, up_h), "BTC/USDT": (dn_l, dn_h)}      # BTC falling, UP rising
+    quiet = lambda *a: None
+
+    s_off, t_off, _ = run_backtest(base, data, Options(), start=start, log=quiet)
+    assert any(t["symbol"] == "UP/USDT" for t in t_off)
+    s_on, t_on, _ = run_backtest(dataclasses.replace(base, market_filter=True), data, Options(), start=start, log=quiet)
+    assert t_on == [] and any("market filter" in k for k in s_on["rejected_by_risk_rules"]), s_on
+
+    # a tiny drawdown limit pauses new entries; nothing opens after the pause
+    s_dd, t_dd, _ = run_backtest(dataclasses.replace(base, max_drawdown_pct=0.002), data, Options(), start=start, log=quiet)
+    pause = s_dd["drawdown_pause"]
+    assert pause and all(t["opened_at"] <= pause["time"] for t in t_dd), (pause, t_dd[-1:])
+    assert any("drawdown" in k for k in s_dd["rejected_by_risk_rules"])
+
+    # walk-forward: settings are chosen on earlier segments only, then scored on the next one
+    prep = prepare(base, {"UP/USDT": (up_l, up_h)}, start)
+    grid = {"stop_atr": (1.5, 2.0), "rr": (2.0, 3.0), "scan_min_score": (2.0,), "market_filter": (False,)}
+    wf = walk_forward(base, prep, Options(), segments=3, grid=grid, min_trades=1, log=quiet)
+    folds = [f for f in wf["folds"] if f.get("chosen")]
+    assert wf["combinations"] == 4 and len(wf["folds"]) == 2 and folds
+    for f in folds:
+        assert f["train_period"][1] == f["test_period"][0] and f["train_period"][0] == str(prep.grid[0])
+        c = f["chosen"]
+        again = simulate(dataclasses.replace(base, scan_min_score=c["scan_min_score"]), prep,
+                         Options(stop_atr=c["stop_atr"], rr=c["rr"]),
+                         (pd.Timestamp(f["test_period"][0]), pd.Timestamp(f["test_period"][1])))[0]
+        assert again["total_return_pct"] == f["test"]["return_pct"]       # scored on the unseen segment
+    expect = (np.prod([1 + f["test"]["return_pct"] / 100 for f in folds]) - 1) * 100
+    assert abs(wf["out_of_sample_return_pct"] - expect) < 1e-2
+
+
+def test_performance_report():
+    import report
+    trades = [{"symbol": "A/USDT", "side": "long", "pnl": 5.0, "entry_confidence": 0.85, "exit_reason": "take profit hit",
+               "opened_at": "2026-02-01T10:00:30+00:00", "closed_at": "2026-02-01T15:00:00+00:00", "mode": "paper"},
+              {"symbol": "B/USDT", "side": "long", "pnl": -2.0, "entry_confidence": 0.7, "exit_reason": "stop loss hit",
+               "opened_at": "2026-02-02T10:00:00+00:00", "closed_at": "2026-02-02T12:00:00+00:00", "mode": "paper"},
+              {"symbol": "A/USDT", "side": "long", "pnl": -1.0, "entry_confidence": 0.95, "exit_reason": "stop loss hit",
+               "opened_at": "2026-02-03T10:00:00+00:00", "closed_at": "2026-02-03T11:00:00+00:00", "mode": "paper"}]
+    decisions = [{"time": "2026-02-01T10:00:00+00:00", "symbol": "A/USDT", "executed": {"action": "BUY"},
+                  "council": {"judge": {"winning_side": "bull"}}}]
+    s = report.trade_stats(trades, decisions)
+    assert s["trades"] == 3 and s["total_pnl"] == 2.0 and s["profit_factor"] == round(5 / 3, 3)
+    assert s["by_confidence"]["0.8-0.9"]["wins"] == 1 and s["by_symbol"]["A/USDT"]["pnl"] == 4.0
+    assert s["by_debate_winner"]["bull"]["trades"] == 1 and s["by_debate_winner"]["unknown"]["trades"] == 2
+
+    # mechanical replay in R: a rising market hits the target, a falling one the stop
+    up_l, _ = _synthetic_candles(drift=0.002)
+    dn_l, _ = _synthetic_candles(drift=-0.002, seed=11)
+    t0 = str(up_l.index[500])
+    c_up = {"time": t0, "symbol": "UP", "side": "long", "price": float(up_l["close"].iloc[500]), "atr_pct": 0.8}
+    r, how = report.replay_r(c_up, up_l, 1.5, 2.0, 0.001)
+    assert how == "target" and abs(r - 2.0) < 1e-6, (r, how)
+    c_dn = {**c_up, "symbol": "DN", "price": float(dn_l["close"].iloc[500])}
+    r, how = report.replay_r(c_dn, dn_l, 1.5, 2.0, 0.001)
+    assert how == "stop" and -1.3 < r < -0.9, (r, how)
+    assert report.replay_r(c_up, None, 1.5, 2.0, 0.001) == (None, "no data")
+
+    # candidates from decisions.jsonl: taken vs skipped, failed Judges and scan-only lines ignored
+    def meeting(sym, action, reasoning="ok"):
+        return {"time": t0, "symbol": sym, "price": c_up["price"] if sym == "UP" else c_dn["price"],
+                "scanner": {"this_pair": {"symbol": sym, "direction": "long", "score": 3}},
+                "market": {"indicators": {"1h": {"atr_pct": 0.8}}},
+                "council": {"judge": {"action": action, "reasoning": reasoning}}, "executed": {"action": action}}
+    rows = [meeting("UP", "BUY"), meeting("DN", "HOLD"), meeting("DN", "HOLD", "Judge failed: quota"),
+            {"type": "scan_only", "time": t0}]
+    cands = report.candidate_meetings(rows, "1h")
+    assert [(c["symbol"], c["taken"]) for c in cands] == [("UP", True), ("DN", False)]
+    jv = report.judge_vs_scanner(cands, {"UP": up_l, "DN": dn_l}, 1.5, 2.0, 0.001)
+    assert jv["taken"]["count"] == 1 and jv["taken"]["avg_R"] > 1.9 and jv["skipped"]["avg_R"] < -0.9
+    assert "not enough" in jv["verdict"]
+
+
+def test_lean_council():
+    import dataclasses
+
+    class Lean(FakeClient):
+        def create(self, model, max_tokens, system, messages):
+            if "MARKET ANALYST" in system:
+                self.calls.append(model)
+                body = {"technical": {"bias": "bullish", "score": 0.6, "summary": "up"},
+                        "news": {"sentiment": "neutral", "score": 0.1, "summary": "quiet"},
+                        "bull": {"thesis": "trend", "conviction": 0.7},
+                        "bear": {"thesis": "late", "conviction": 0.3, "recommendation": "stay_flat"}}
+                return types.SimpleNamespace(content=[types.SimpleNamespace(type="text", text=json.dumps(body))])
+            return super().create(model, max_tokens, system, messages)
+
+    cfg = dataclasses.replace(Config(), council_mode="lean", analyst_model="a", judge_model="j", judge_second_look=True)
+    client = Lean()
+    out = run_council(client, cfg, {"symbol": "BTC/USDT", "price": 100, "change_24h_pct": 1}, {}, {"position": None})
+    assert client.calls == ["a", "j"], client.calls                     # 2 AI calls, no second look
+    assert out["judge"]["action"] == "BUY" and out["council_mode"] == "lean"
+    assert out["technical"]["bias"] == "bullish" and out["bull"]["conviction"] == 0.7
+    assert out["bear"]["recommendation"] == "stay_flat"
+    # the risk rules' confluence check still sees the four reports
+    rm = RiskManager(dataclasses.replace(Config(), market_type="spot"))
+    a, note = rm.check(out["judge"], 100.0, fresh_state(), 1000, council=out)
+    assert a["action"] in ("BUY", "HOLD"), note
+
+    class Broken(FakeClient):
+        def create(self, **kw):
+            raise RuntimeError("boom")
+    out = run_council(Broken(), cfg, {"symbol": "BTC/USDT", "price": 100, "change_24h_pct": 1}, {}, {"position": None})
+    assert out["judge"]["action"] == "HOLD" and "error" in out["technical"] and "error" in out["bull"]
+
+
+def test_loss_streak_brake_and_correlation_limit():
+    import dataclasses
+    from risk import return_correlation
+    buy = {"action": "BUY", "confidence": 0.8, "position_size_pct": 0.05, "stop_loss": 98, "take_profit": 105}
+    rm = RiskManager(dataclasses.replace(Config(), market_type="spot", loss_streak_n=3, loss_streak_size_mult=0.5,
+                                         max_correlated=1, correlation_threshold=0.7))
+    a, _ = rm.check(buy, 100.0, {**fresh_state(), "loss_streak": 2}, 1000)
+    full = a["size_pct"]
+    a, _ = rm.check(buy, 100.0, {**fresh_state(), "loss_streak": 3}, 1000)
+    assert abs(a["size_pct"] - full * 0.5) < 1e-12                         # half size after 3 losses
+    a, note = rm.check(buy, 100.0, fresh_state(), 1000, market={"correlated_open": 1})
+    assert a["action"] == "HOLD" and "moving with this pair" in note
+    a, note = rm.check(buy, 100.0, fresh_state(), 1000, market={"correlated_open": 0})
+    assert a["action"] == "BUY", note
+    fut = RiskManager(futures_cfg(loss_streak_n=2, loss_streak_size_mult=0.5, leverage=5, max_leverage=10,
+                                  min_leverage=1, risk_based_sizing=True, risk_per_trade_pct=0.01,
+                                  max_risk_per_trade_pct=0.015, max_total_risk_pct=0.06))
+    short = {"action": "SHORT", "confidence": 0.8, "risk_pct": 0.006, "leverage": 10, "stop_loss": 101.5, "take_profit": 96}
+    a1, _ = fut.check(short, 100.0, fresh_state(), 1000)
+    a2, _ = fut.check(short, 100.0, {**fresh_state(), "loss_streak": 2}, 1000)
+    assert abs(a2["risk_pct"] - a1["risk_pct"] * 0.5) < 1e-9, (a1, a2)
+
+    rng = np.random.default_rng(3)
+    base = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, 300)))
+    twin = base * (1 + rng.normal(0, 0.0005, 300))
+    other = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, 300)))
+    assert return_correlation(base, twin) > 0.9 and abs(return_correlation(base, other)) < 0.3
+    assert return_correlation(base[:10], twin[:10]) is None
+
+
+def test_live_breakeven_trailing_and_time_stop():
+    import tempfile
+    from datetime import datetime, timedelta, timezone
+    import executor
+    import main as bot_main
+    bot_main.make_executor = executor.make_executor
+    tmp = tempfile.mkdtemp()
+    cfg = Config()
+    cfg.mode, cfg.market_type, cfg.llm_provider, cfg.gemini_api_key = "paper", "spot", "gemini", "unused"
+    cfg.state_file, cfg.decisions_file = os.path.join(tmp, "state.json"), os.path.join(tmp, "d.jsonl")
+    cfg.breakeven_r, cfg.trail_atr, cfg.max_hold_hours, cfg.fee_rate = 1.0, 0, 0, 0.001
+    bot = bot_main.Bot(cfg)
+    bot.executor.ex = None
+    px = {"v": 100.0}
+    bot.executor.price = lambda symbol=None: px["v"]
+    scfg = bot.for_symbol("ETH/USDT")
+    a = {"side": "long", "size_pct": 0.05, "stop_loss": 98.0, "take_profit": 106.0, "atr_pct": 1.0}
+    bot.open_position(a, 100.0, {}, scfg)
+    pos = bot.positions[0]
+    entry = pos["entry_price"]
+    px["v"] = entry + 1.0
+    bot.check_exits()
+    assert pos["stop_loss"] == 98.0                                         # +0.5R: not yet
+    px["v"] = entry + 2.2
+    bot.check_exits()
+    be = pos["stop_loss"]
+    assert be > entry and abs(be - entry * 1.002) < 1e-6                   # entry + both fees
+    px["v"] = entry + 1.0
+    bot.check_exits()
+    assert pos["stop_loss"] == be                                           # never moves back down
+    px["v"] = be - 0.01
+    bot.check_exits()
+    assert not bot.positions and bot.state["trades"][-1]["exit_reason"] == "stop loss hit"
+    assert abs(bot.state["trades"][-1]["pnl"]) < 0.05                      # ~break-even after fees
+
+    # trailing: the stop follows the best price by 2 x the entry ATR
+    cfg.breakeven_r, cfg.trail_atr = 0, 2.0
+    bot.open_position(a, 100.0, {}, scfg)
+    pos = bot.positions[0]
+    px["v"] = pos["entry_price"] * 1.05
+    bot.check_exits()
+    assert abs(pos["stop_loss"] - px["v"] * 0.98) < 1e-6, pos["stop_loss"]
+    s1 = pos["stop_loss"]
+    px["v"] *= 0.99
+    bot.check_exits()
+    assert pos["stop_loss"] == s1                                           # trailing never loosens
+    pos["adds"] = 1
+    px["v"] = pos["entry_price"] * 1.055
+    bot.check_exits()
+    assert pos["stop_loss"] == s1                                           # after an ADD the stop stays put
+
+    # time stop and the losing-streak counter
+    cfg.trail_atr, cfg.max_hold_hours = 0, 24
+    pos["opened_at"] = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat(timespec="seconds")
+    bot.check_exits()
+    assert not bot.positions and bot.state["trades"][-1]["exit_reason"] == "time stop"
+    assert bot.state["loss_streak"] == 0                                    # that one was a win
+    bot.open_position(a, 100.0, {}, scfg)
+    px["v"] = 90.0
+    bot.check_exits()
+    assert bot.state["loss_streak"] == 1
+
+
+def test_backtest_trade_management_and_ideas():
+    import dataclasses
+    from backtest import Options, compare_variants, prepare, print_compare, run_compare, simulate
+    up_l, up_h = _synthetic_candles(drift=0.0004)
+    dn_l, dn_h = _synthetic_candles(drift=-0.0004, seed=11)
+    flat_l, flat_h = _synthetic_candles(drift=0.0, seed=5)
+    start = up_l.index[80 * 24]
+    cfg = dataclasses.replace(Config(), market_type="spot", mode="paper", loop_minutes=60, council_candidates=2,
+                              scan_min_score=2.0, paper_start_balance=1000, fee_rate=0.001, max_trades_per_day=6,
+                              market_filter_symbol="BTC/USDT", max_drawdown_pct=0)
+    prep = prepare(cfg, {"UP/USDT": (up_l, up_h), "DOWN/USDT": (dn_l, dn_h), "FLAT/USDT": (flat_l, flat_h)},
+                   start, log=lambda *a: None)
+
+    def books(s, trades):
+        assert abs(s["end_equity"] - (1000 + sum(t["pnl"] for t in trades))) < 1e-3, s["end_equity"]
+
+    base, bt, _ = simulate(cfg, prep, Options())
+    books(base, bt)
+    for opts in (Options(breakeven_r=1.0), Options(trail_atr=2.0, rr=6.0), Options(max_hold_hours=12),
+                 Options(partial_r=1.0), Options(maker_entry=True, bnb_discount=0.25), Options(range_mode=True),
+                 Options(avg_adds=3, avg_step_atr=1.0)):
+        s, trades, _ = simulate(cfg, prep, opts)
+        books(s, trades)
+    s, trades, _ = simulate(cfg, prep, Options(max_hold_hours=12))
+    assert all(t["hours"] <= 13 for t in trades) and any(t["exit_reason"] == "time stop" for t in trades)
+    s, trades, _ = simulate(cfg, prep, Options(maker_entry=True, bnb_discount=0.25))
+    assert s["fees_paid"] < base["fees_paid"]
+    s, trades, _ = simulate(cfg, prep, Options(partial_r=1.0))
+    assert any(t["partial"] for t in trades)
+    s, trades, _ = simulate(cfg, prep, Options(breakeven_r=1.0))
+    assert any(abs(t["pnl"]) < 0.5 and t["exit_reason"] == "stop loss hit" for t in trades)   # break-even stop-outs
+    s, trades, _ = simulate(cfg, prep, Options(avg_adds=3, avg_step_atr=1.0))
+    assert s["settings"]["averaging_down"]["adds_done"] > 0 and any(t["adds"] for t in trades)
+    s, trades, _ = simulate(cfg, prep, Options(range_mode=True))
+    assert s["settings"]["range_mode"]
+    s, trades, _ = simulate(dataclasses.replace(cfg, loss_streak_n=1, loss_streak_size_mult=0.5), prep, Options())
+    books(s, trades)
+    # an add and the take profit never fill in the same candle (the high may have come before the low)
+    s, trades, _ = simulate(cfg, prep, Options(avg_adds=1, avg_step_atr=0.01))
+    assert any(t["adds"] for t in trades)
+    assert all(t["hours"] > 1 for t in trades if t["adds"] and t["exit_reason"] == "take profit hit")
+    rows = run_compare(cfg, prep)
+    assert len(rows) == len(compare_variants(cfg)) and all(len(h) == 2 for _, _, h, _ in rows)
+    print_compare(rows)
+
+
+def test_backtest_entry_rules():
+    import dataclasses
+    from backtest import ENTRY_RULES, Options, entry_signals, prepare, run_entries, simulate
+    up, dn = _synthetic_candles(drift=0.0004), _synthetic_candles(drift=-0.0004, seed=11)
+    start = up[0].index[80 * 24]
+    cfg = dataclasses.replace(Config(), market_type="spot", mode="paper", loop_minutes=60, scan_min_score=2.0,
+                              fee_rate=0.001, market_filter_symbol="BTC/USDT", max_drawdown_pct=0)
+    prep = prepare(cfg, {"UP/USDT": up, "DOWN/USDT": dn}, start, log=lambda *a: None)
+    assert entry_signals(prep, "scanner") is prep
+
+    # no look-ahead: candles after a cut-off must not change any signal before it
+    cut = up[0].index[95 * 24]
+    def garbled(pair):
+        l, h = pair[0].copy(), pair[1].copy()
+        l.loc[l.index > cut, ["open", "high", "low", "close"]] *= 3
+        h.loc[h.index >= cut.normalize(), ["open", "high", "low", "close"]] *= 3
+        return l, h
+    prep2 = prepare(cfg, {"UP/USDT": garbled(up), "DOWN/USDT": garbled(dn)}, start, log=lambda *a: None)
+    for rule in ("breakout", "strength", "dip"):
+        a, b = entry_signals(prep, rule).signals, entry_signals(prep2, rule).signals
+        before = [t for t in a if t <= cut]
+        assert all(a[t]["ranked"] == b[t]["ranked"] for t in before), rule
+        assert any(a[t]["ranked"] for t in before), rule
+
+    for t, sig in entry_signals(prep, "breakout").signals.items():
+        for _, sym, side, i, _ in sig["ranked"]:
+            x = prep.series[sym]
+            assert side == "long" and x.c[i] > x.h[i - 480:i].max()          # above the prior 20 days
+    ranked = [r for sig in entry_signals(prep, "strength").signals.values() for r in sig["ranked"]]
+    assert {r[1] for r in ranked if prep.series[r[1]].c[r[3]] <= prep.series[r[1]].c[r[3] - 720]} == set()
+    r1 = simulate(cfg, entry_signals(prep, "random", seed=1, prob=0.05), Options())[1]
+    assert r1 and r1 == simulate(cfg, entry_signals(prep, "random", seed=1, prob=0.05), Options())[1]
+    # futures: shorts are the mirror image, and need ALLOW_SHORTS
+    fcfg = futures_cfg(loop_minutes=60, scan_min_score=2.0, leverage=5, max_leverage=10, min_leverage=1,
+                       risk_based_sizing=True, risk_per_trade_pct=0.01, max_risk_per_trade_pct=0.015,
+                       max_total_risk_pct=0.06, max_drawdown_pct=0)
+    fprep = prepare(fcfg, {"UP/USDT:USDT": up, "DOWN/USDT:USDT": dn}, start, log=lambda *a: None)
+    for rule in ("breakout", "strength", "dip"):
+        rows = [r for sig in entry_signals(fprep, rule).signals.values() for r in sig["ranked"]]
+        assert any(r[2] == "short" for r in rows), rule
+    for _, sym, side, i, _ in [r for sig in entry_signals(fprep, "breakout").signals.values() for r in sig["ranked"]]:
+        x = fprep.series[sym]
+        assert x.c[i] > x.h[i - 480:i].max() if side == "long" else x.c[i] < x.l[i - 480:i].min()
+    ft = simulate(fcfg, entry_signals(fprep, "random", 1, 0.05, 0.5), Options())[1]
+    assert {t["side"] for t in ft} == {"long", "short"}
+    assert all(abs(t["r"]) < 1.5 for t in ft if t["exit_reason"] == "stop loss hit")       # a stop costs ~1R
+    assert not any(t["exit_reason"] == "liquidated" for t in ft)                          # the stop fills first
+    rows = run_entries(cfg, prep, runs=5)
+    assert len(rows) == 2 * len(ENTRY_RULES)
+    assert all(0 <= r["beats_random_pct"] <= 100 for r in rows if r["trades"])
+
+
+def test_only_one_copy_can_run():
+    """Two real processes: the second is refused, and the lock goes away when the first is killed."""
+    import subprocess
+    import tempfile
+    import main as bot_main
+    state = os.path.join(tempfile.mkdtemp(), "state.json")
+    here = os.path.dirname(os.path.abspath(__file__))
+    hold = ("import sys, time; sys.path.insert(0, sys.argv[1]); import main; "
+            "f = main.lock_state(sys.argv[2]); print('locked', flush=True); time.sleep(120)")
+    p = subprocess.Popen([sys.executable, "-c", hold, here, state], stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().strip() == "locked"
+        try:
+            bot_main.lock_state(state)
+            raise AssertionError("a second copy got the lock")
+        except bot_main.AlreadyRunning as exc:
+            assert "process" in str(exc) and "started" in str(exc)
+        # the real command line: refused before a Bot exists, so nothing is written
+        env = {**os.environ, "MODE": "paper", "STATE_FILE": state}
+        r = subprocess.run([sys.executable, os.path.join(here, "main.py"), "--once"], cwd=here, env=env,
+                           capture_output=True, text=True, timeout=60)
+        assert r.returncode == 1 and "already running" in r.stderr and not os.path.exists(state), r.stderr
+        bot_main.lock_state(state + "2").close()                      # another state file is independent
+    finally:
+        p.kill()
+        p.wait()
+    for _ in range(50):                                               # Windows may release it a moment later
+        try:
+            bot_main.lock_state(state).close()
+            break
+        except bot_main.AlreadyRunning:
+            time.sleep(0.1)
+    else:
+        raise AssertionError("the lock survived a killed process")
 
 
 if __name__ == "__main__":

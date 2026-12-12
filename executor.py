@@ -115,9 +115,11 @@ class PaperExecutor:
 class BinanceExecutor:
     """Real spot orders on Binance. mode='testnet' uses testnet.binance.vision.
 
-    Spot exits are enforced by the bot only (no exchange-side stop orders yet)."""
-
-    exchange_stops = False
+    With SPOT_EXCHANGE_STOPS (default on) every position gets ONE OCO sell order on Binance: a stop-loss leg
+    below the price and a take-profit (LIMIT_MAKER) leg above it. When one leg fills Binance cancels the other,
+    so exits survive the bot or server going down. An OCO locks the coins it sells, so it has to be cancelled
+    before the bot sells them itself or moves the stop: unlike futures there is a moment between cancel and
+    re-place. The bot keeps checking stops every CHECK_SECONDS as a second line of defence."""
 
     def __init__(self, cfg, exchange=None):
         if exchange is None and (not cfg.binance_api_key or not cfg.binance_api_secret):
@@ -132,6 +134,7 @@ class BinanceExecutor:
         if exchange is None and cfg.mode == "testnet":
             self.ex.set_sandbox_mode(True)
         self.ex.load_markets()
+        self.exchange_stops = bool(getattr(cfg, "spot_exchange_stops", True))
 
     def has_symbol(self, symbol) -> bool:
         """Testnet lists far fewer pairs than mainnet."""
@@ -174,12 +177,25 @@ class BinanceExecutor:
         return {"qty": amount, "price": avg, "proceeds": proceeds, "order_id": order.get("id")}
 
     open = PaperExecutor.open
-    close = PaperExecutor.close
     add = PaperExecutor.add
     position_value = PaperExecutor.position_value
 
+    def close(self, pos, price):
+        """Sell the position at market. If its OCO already sold it on Binance, report that fill instead."""
+        if pos.get("oco_id"):
+            done = self._closed_by_oco(pos)
+            if done:
+                return done
+            ref = dict(pos)                # keep the order ids: the OCO may fill while it is being cancelled
+            self.cancel_protection(pos)    # frees the locked coins so they can be sold
+            done = self._closed_by_oco(ref)
+            if done:
+                return done
+        return self.market_sell(pos["qty"], price, pos["symbol"])
+
     def exchange_positions(self):
-        """Spot 'positions' = base-asset balances (free + locked) worth more than a few USDT."""
+        """Spot 'positions' = base-asset balances (free + locked) big enough to sell. Smaller leftovers
+        ('dust', e.g. what step-size rounding leaves after a stop or target sells) are not positions."""
         bal = self.ex.fetch_balance()
         totals = bal.get("total") or {}
         out = []
@@ -188,8 +204,160 @@ class BinanceExecutor:
                 continue
             sym = f"{asset}/{self.cfg.quote_asset}"
             if sym in self.ex.markets:
+                lim = self.ex.markets[sym].get("limits") or {}
+                if float(amount) < ((lim.get("amount") or {}).get("min") or 0):
+                    continue
+                cmin = (lim.get("cost") or {}).get("min")
+                if cmin:
+                    try:
+                        if float(amount) * self.price(sym) < cmin:
+                            continue
+                    except ccxt.BaseError:
+                        pass  # no price: keep it, better flagged than ignored
                 out.append({"symbol": sym, "qty": float(amount), "side": "long"})
         return out
+
+    # ---- exchange-side stop + target: one OCO sell order per position
+    def _api(self, name, path, method, params):
+        """Binance endpoint through ccxt's implicit method, or its generic request() on older ccxt."""
+        fn = getattr(self.ex, name, None)
+        if fn is not None:
+            return fn(params)
+        return self.ex.request(path, "private", method, params)
+
+    def _stop_leg(self, symbol, stop):
+        """Market stop (STOP_LOSS) if the pair allows it - it always exits - else a stop-limit a bit below."""
+        market = self.ex.market(symbol)
+        types = (market.get("info") or {}).get("orderTypes") or []
+        stop_px = self.ex.price_to_precision(symbol, stop)
+        if not types or "STOP_LOSS" in types:
+            return {"belowType": "STOP_LOSS", "belowStopPrice": stop_px}
+        limit = self.ex.price_to_precision(symbol, stop * (1 - self.cfg.spot_stop_limit_slippage))
+        return {"belowType": "STOP_LOSS_LIMIT", "belowStopPrice": stop_px, "belowPrice": limit,
+                "belowTimeInForce": "GTC"}
+
+    def _place_oco(self, pos, stop_loss, take_profit):
+        """Place the OCO for the coins held (never more than are free). Returns the ids to store on pos."""
+        sym = pos["symbol"]
+        market = self.ex.market(sym)
+        qty = float(self.ex.amount_to_precision(sym, min(pos["qty"], self._free(market["base"]))))
+        check_order_limits(market, qty, stop_loss)
+        res = self._api("privatePostOrderListOco", "orderList/oco", "POST", {
+            "symbol": market["id"], "side": "SELL", "quantity": self.ex.amount_to_precision(sym, qty),
+            "aboveType": "LIMIT_MAKER", "abovePrice": self.ex.price_to_precision(sym, take_profit),
+            **self._stop_leg(sym, stop_loss)})
+        ids = {"oco_id": str(res["orderListId"]), "sl_order_id": None, "tp_order_id": None}
+        for r in res.get("orderReports") or []:
+            key = "sl_order_id" if str(r.get("type", "")).startswith("STOP") else "tp_order_id"
+            ids[key] = str(r.get("orderId"))
+        if not ids["sl_order_id"] or not ids["tp_order_id"]:  # no reports: order of the legs is not guaranteed
+            legs = [str(o.get("orderId")) for o in res.get("orders") or []]
+            ids["sl_order_id"], ids["tp_order_id"] = (legs + [None, None])[:2]
+        return ids
+
+    def protect(self, pos):
+        """Place the stop-loss + take-profit OCO on Binance for a newly opened position."""
+        pos.update(self._place_oco(pos, pos["stop_loss"], pos["take_profit"]))
+        return True
+
+    def _oco_status(self, pos):
+        """'open' while Binance is still working the OCO, 'done' once it filled or was cancelled, None if unknown."""
+        if not pos.get("oco_id"):
+            return None
+        try:
+            r = self._api("privateGetOrderList", "orderList", "GET", {"orderListId": pos["oco_id"]})
+        except ccxt.BaseError:
+            return None
+        return "open" if r.get("listOrderStatus") == "EXECUTING" else "done"
+
+    def _oco_fill(self, pos):
+        """If a leg of the OCO filled: (average price, quote received, 'stop loss'|'take profit'), else Nones."""
+        for oid in (pos.get("sl_order_id"), pos.get("tp_order_id")):
+            if not oid:
+                continue
+            try:
+                o = self.ex.fetch_order(oid, pos["symbol"])
+            except ccxt.BaseError:
+                continue
+            if o.get("status") == "closed" and float(o.get("filled") or 0) > 0:
+                kind = str((o.get("info") or {}).get("type") or o.get("type") or "").upper()
+                label = "stop loss" if kind.startswith("STOP") else "take profit"
+                avg = float(o.get("average") or o.get("price") or 0) or None
+                return avg, float(o.get("cost") or 0) or None, label
+        return None, None, None
+
+    def _closed_by_oco(self, pos):
+        """The close() result if the OCO already sold the position, else None."""
+        if self._oco_status(pos) == "open":
+            return None
+        px, cost, label = self._oco_fill(pos)
+        if not label:
+            return None
+        px = px or (pos["stop_loss"] if label == "stop loss" else pos["take_profit"])
+        proceeds = (cost or pos["qty"] * px) * (1 - self.cfg.fee_rate)
+        return {"qty": pos["qty"], "price": px, "proceeds": proceeds, "already_closed": label}
+
+    def closed_by_exchange(self, pos) -> bool:
+        """True if the position's OCO already sold it on Binance (used by the bot's exchange sync)."""
+        return pos.get("oco_id") is not None and self._oco_status(pos) == "done" and bool(self._oco_fill(pos)[2])
+
+    def cancel_protection(self, pos):
+        if pos.get("oco_id"):
+            try:
+                self._api("privateDeleteOrderList", "orderList", "DELETE",
+                          {"symbol": self.ex.market(pos["symbol"])["id"], "orderListId": pos["oco_id"]})
+            except ccxt.BaseError:
+                pass  # already filled or cancelled; callers check what happened
+        pos["oco_id"] = pos["sl_order_id"] = pos["tp_order_id"] = None
+
+    def _replace_oco(self, pos, stop_loss, take_profit) -> bool:
+        """Cancel the OCO, then place a new one (the old one locks the coins). If the new one is refused the
+        old stop/target is put back and the error re-raised. False if the old OCO filled meanwhile."""
+        if pos.get("oco_id"):
+            ref = dict(pos)
+            self.cancel_protection(pos)
+            if self._oco_fill(ref)[2]:  # sold just before the cancel: keep the ids so the sync records it
+                pos.update(oco_id=ref["oco_id"], sl_order_id=ref["sl_order_id"], tp_order_id=ref["tp_order_id"])
+                return False
+        try:
+            pos.update(self._place_oco(pos, stop_loss, take_profit))
+        except Exception as exc:
+            try:
+                pos.update(self._place_oco(pos, pos["stop_loss"], pos["take_profit"]))
+            except Exception:
+                raise RuntimeError(f"new stop/target refused ({type(exc).__name__}: {exc}) and the old one "
+                                   "could not be restored - the bot is enforcing them itself") from exc
+            raise
+        return True
+
+    def update_protection(self, pos, stop_loss=None, take_profit=None):
+        new_sl = pos["stop_loss"] if stop_loss is None else stop_loss
+        new_tp = pos["take_profit"] if take_profit is None else take_profit
+        if new_sl == pos["stop_loss"] and new_tp == pos["take_profit"]:
+            return
+        if self._replace_oco(pos, new_sl, new_tp):
+            pos["stop_loss"], pos["take_profit"] = new_sl, new_tp
+
+    def resize_protection(self, pos):
+        """After an add: one OCO covering the whole (bigger) position."""
+        self._replace_oco(pos, pos["stop_loss"], pos["take_profit"])
+
+    def ensure_protection(self, pos):
+        """Re-place the OCO if it is missing on Binance (after a restart or a failed re-place). Returns notes."""
+        status = self._oco_status(pos)
+        if status == "open":
+            return []
+        if status == "done" and self._oco_fill(pos)[2]:
+            return []  # it sold the position: the bot's exchange sync records the close
+        pos.update(self._place_oco(pos, pos["stop_loss"], pos["take_profit"]))
+        return ["re-placed stop/target (OCO) order"]
+
+    def account_summary(self):
+        """Read-only snapshot for `main.py --check-exchange`."""
+        bal = self.ex.fetch_balance()
+        q = self.cfg.quote_asset
+        return {f"{q.lower()}_free": (bal.get("free") or {}).get(q), f"{q.lower()}_total": (bal.get("total") or {}).get(q),
+                "positions": self.exchange_positions(), "open_orders": len(self.ex.fetch_open_orders())}
 
 
 # ----------------------------------------------------------------------------- futures
